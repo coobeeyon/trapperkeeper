@@ -69,6 +69,14 @@ impl Repo {
         self._tmp.path().join("private-events")
     }
 }
+fn paths(v: &Value) -> Vec<&str> {
+    v["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["path"].as_str().unwrap())
+        .collect()
+}
 fn logs(path: &Path) -> Vec<Value> {
     fs::read_dir(path)
         .unwrap()
@@ -195,10 +203,16 @@ fn no_match_partial_and_unavailable_are_distinct() {
     assert_eq!(v["hits"], json!([]));
     fs::remove_file(r.wiki.join("index.md")).unwrap();
     fs::remove_file(r.wiki.join("toc.md")).unwrap();
+    // Neither navigation file is needed, but the wiki itself is.
+    let v = r.find("shipping");
+    assert_eq!(v["status"], "ok");
+    assert_eq!(v["hits"][0]["path"], "pages/releases.md");
+    fs::rename(&r.wiki, r.root.join("moved")).unwrap();
     r.cmd()
         .args(["find", "shipping", "--json"])
         .assert()
         .code(1);
+    fs::rename(r.root.join("moved"), &r.wiki).unwrap();
     fs::remove_file(r.root.join(".trapperkeeper.json")).unwrap();
     r.cmd()
         .args(["find", "shipping", "--json"])
@@ -403,19 +417,24 @@ fn empty_report_does_not_create_directory_and_prime_teaches_feedback() {
     assert!(text.contains("trk feedback"));
 }
 #[test]
-fn oversized_binary_and_unlinked_pages_are_excluded() {
+fn binary_pages_are_excluded_but_large_and_unlinked_pages_are_not() {
     let r = Repo::new();
     fs::write(
         r.wiki.join("pages/releases.md"),
-        "x".repeat(1024 * 1024 + 1),
+        "x".repeat(1024 * 1024 + 1) + "\nzebra\n",
     )
     .unwrap();
     fs::write(r.wiki.join("pages/queue.md"), [0xff, 0xfe]).unwrap();
-    fs::write(r.wiki.join("pages/unlinked.md"), "shipping").unwrap();
-    let v = r.find("shipping");
+    fs::write(r.wiki.join("pages/unlinked.md"), "zebra crossing").unwrap();
+    let v = r.find("zebra");
     assert_eq!(v["status"], "partial");
-    assert_eq!(v["coverage"]["pages_read"], 0);
-    assert_eq!(v["hits"], json!([]));
+    assert_eq!(v["coverage"]["pages_read"], 2);
+    assert_eq!(v["coverage"]["excluded"], 1);
+    assert_eq!(
+        v["warnings"],
+        json!(["1 files or folders not searched: pages/queue.md: not UTF-8"])
+    );
+    assert_eq!(paths(&v), ["pages/unlinked.md", "pages/releases.md"]);
 }
 /// An index.md of at least `bytes`, whose only useful route is its last line.
 /// The filler repeats one remote link, which is not a search target.
@@ -452,7 +471,7 @@ fn large_index_still_routes() {
     );
 }
 #[test]
-fn pages_keep_their_limit_even_when_named_like_navigation() {
+fn pages_have_no_limit_of_their_own_even_when_named_like_navigation() {
     let r = Repo::new();
     let page = |bytes: usize| format!("# Zebra\n{}", "x".repeat(bytes - "# Zebra\n".len()));
     fs::write(
@@ -461,12 +480,13 @@ fn pages_keep_their_limit_even_when_named_like_navigation() {
     )
     .unwrap();
     fs::write(r.wiki.join("pages/queue.md"), page(1024 * 1024)).unwrap();
-    fs::write(r.wiki.join("pages/index.md"), page(1024 * 1024 + 1)).unwrap();
+    fs::write(r.wiki.join("pages/index.md"), page(5 * 1024 * 1024)).unwrap();
     let v = r.find("zebra");
-    assert_eq!(v["status"], "partial");
-    assert_eq!(v["coverage"]["excluded"], 1);
-    assert_eq!(v["hits"].as_array().unwrap().len(), 1);
-    assert_eq!(v["hits"][0]["path"], "pages/queue.md");
+    assert_eq!(v["status"], "ok");
+    assert_eq!(v["coverage"]["excluded"], 0);
+    let mut found = paths(&v);
+    found.sort();
+    assert_eq!(found, ["pages/index.md", "pages/queue.md"]);
 }
 #[test]
 fn oversized_navigation_says_routing_is_lost() {
@@ -484,7 +504,7 @@ fn oversized_navigation_says_routing_is_lost() {
     assert_eq!(v["hits"], json!([]));
     let lost = "ALL index.md ROUTING IS LOST: index.md was not read (4194305 bytes is over the 4194304-byte limit)";
     assert!(v["warnings"][0].as_str().unwrap().starts_with(lost));
-    // toc.md still routes, and the warning fits the smallest text output.
+    // Pages are still found, and the warning fits the smallest text output.
     let out = r
         .cmd()
         .args(["find", "shipping", "--max-chars", "1024", "--no-telemetry"])
@@ -496,16 +516,14 @@ fn oversized_navigation_says_routing_is_lost() {
         .contains(&format!("Warning: {lost}")));
     assert_eq!(r.find("shipping")["hits"][0]["path"], "pages/releases.md");
 
+    // Losing both files loses their phrases, not the pages.
     fs::write(r.wiki.join("toc.md"), &index).unwrap();
-    let out = r
-        .cmd()
-        .args(["find", "shipping", "--json"])
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8(out.stdout)
-        .unwrap()
-        .contains("toc.md: 4194305 bytes is over the 4194304-byte limit"));
+    let v = r.find("shipping");
+    assert_eq!(v["status"], "partial");
+    assert_eq!(v["hits"][0]["path"], "pages/releases.md");
+    assert!(v["warnings"][1].as_str().unwrap().starts_with(
+        "ALL toc.md ROUTING IS LOST: toc.md was not read (4194305 bytes is over the 4194304-byte limit)"
+    ));
 }
 #[test]
 fn too_many_navigation_links_says_routing_is_partly_lost() {
@@ -859,4 +877,263 @@ fn empty_git_folder_in_parent_is_not_a_repository() {
         .assert()
         .success();
     assert_eq!(logs(&r.log()).len(), 1);
+}
+
+/// A wiki with no index.md or toc.md and only the given pages.
+fn bare(pages: &[(&str, &str)]) -> Repo {
+    let r = Repo::new();
+    for old in ["index.md", "toc.md", "pages/releases.md", "pages/queue.md"] {
+        fs::remove_file(r.wiki.join(old)).unwrap();
+    }
+    for (path, text) in pages {
+        let path = r.wiki.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    r
+}
+
+#[test]
+fn every_page_is_found_without_navigation_at_any_depth() {
+    let r = bare(&[
+        ("root-page.md", "# Tides\nThe harbour gauge.\n"),
+        ("pages/deep/er/nested.md", "# Moorings\nThe harbour wall.\n"),
+        ("sources/survey.md", "# Survey\nThe harbour depth.\n"),
+        (".hidden/private.md", "# Hidden\nThe harbour secret.\n"),
+        ("notes.txt", "The harbour text.\n"),
+    ]);
+    let v = r.find("harbour");
+    assert_eq!(v["status"], "ok");
+    assert_eq!(v["warnings"], json!([]));
+    assert_eq!(v["coverage"]["candidates"], 3);
+    assert_eq!(v["hits"][0]["navigation"], Value::Null);
+    let mut found = paths(&v);
+    // Raw source material is a record, not a current page.
+    assert_eq!(found[2], "sources/survey.md");
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            "pages/deep/er/nested.md",
+            "root-page.md",
+            "sources/survey.md"
+        ]
+    );
+    let text = r
+        .cmd()
+        .args(["find", "harbour", "--no-telemetry"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("kind: history; terms:"));
+    assert!(!text.contains("via "));
+}
+
+#[test]
+fn an_index_entry_still_helps_and_unlinked_pages_are_searched_too() {
+    let r = Repo::new();
+    fs::write(
+        r.wiki.join("pages/unlinked.md"),
+        "# Harbour\nShipping lanes and release buoys.\n",
+    )
+    .unwrap();
+    assert_eq!(r.find("buoys")["hits"][0]["path"], "pages/unlinked.md");
+    let v = r.find("release authority");
+    assert_eq!(v["hits"][0]["path"], "pages/releases.md");
+    assert_eq!(v["hits"][0]["navigation"], "index.md:1");
+}
+
+#[test]
+fn page_kind_ranks_current_first_then_history_then_diary() {
+    let body = "The valve pressure is checked by hand.\n";
+    let page = |kind: &str| format!("# Boiler\n{kind}\n\n## Valve pressure\n{body}");
+    let r = bare(&[
+        ("pages/a.md", &page("Page kind: diary")),
+        ("pages/b.md", &page("- **Page kind:** History (see c.md)")),
+        ("pages/c.md", &page("page kind: current")),
+    ]);
+    let v = r.find("boiler valve pressure checked");
+    assert_eq!(paths(&v), ["pages/c.md", "pages/b.md", "pages/a.md"]);
+    let kinds: Vec<_> = v["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["current", "history", "diary"]);
+    // A heading that is the exact query does not lift an older record either.
+    assert_eq!(
+        paths(&r.find("valve pressure")),
+        ["pages/c.md", "pages/b.md", "pages/a.md"]
+    );
+    // Asking about the past removes the difference; ties go by path.
+    assert_eq!(
+        paths(&r.find("earlier boiler valve pressure")),
+        ["pages/a.md", "pages/b.md", "pages/c.md"]
+    );
+}
+
+#[test]
+fn history_with_the_better_answer_can_still_win() {
+    let r = bare(&[
+        (
+            "pages/pump-history.md",
+            "# Pump history\n## Impeller swap\nThe bronze impeller cracked in transit.\n",
+        ),
+        ("pages/paint.md", "# Paint\nBronze is one of the colours.\n"),
+    ]);
+    let v = r.find("bronze impeller cracked");
+    assert_eq!(v["hits"][0]["path"], "pages/pump-history.md");
+    assert_eq!(v["hits"][0]["kind"], "history");
+}
+
+#[test]
+fn page_kind_is_guessed_from_names_headings_and_status() {
+    let entry = "The cooling fan was replaced.\n";
+    let dated = format!("# Fan ledger\n## 2026-01-02 fan\n{entry}## 2026-01-03 fan\nQuiet.\n");
+    let r = bare(&[
+        ("log.md", entry),
+        ("pages/fan-history.md", entry),
+        ("pages/fan-ledger.md", &dated),
+        ("pages/quoted.md", &format!("# Draft\n\n> **Superseded** by another page.\n\n{entry}")),
+        ("pages/status.md", &format!("# Plan\nOwner: nobody\n**Status:** archived\n\n{entry}")),
+        // None of these is a record of the past.
+        ("pages/event-log.md", &format!("# Event log\n## Format\n{entry}")),
+        ("pages/linked.md", &format!("# Fan\n**Related:** [history](fan-history.md)\nStatus: current; superseded notes are in fan-history.md\n{entry}")),
+        ("pages/marked-history.md", &format!("# Undo history\nPage kind: current\n{entry}")),
+    ]);
+    let out = r
+        .cmd()
+        .args(["find", "cooling fan replaced", "--json", "--no-telemetry"])
+        .args(["--limit", "10", "--max-chars", "12000"])
+        .output()
+        .unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let mut kinds: Vec<_> = v["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| (h["path"].as_str().unwrap(), h["kind"].as_str().unwrap()))
+        .collect();
+    kinds.sort();
+    assert_eq!(
+        kinds,
+        [
+            ("log.md", "diary"),
+            ("pages/event-log.md", "current"),
+            ("pages/fan-history.md", "history"),
+            ("pages/fan-ledger.md", "diary"),
+            ("pages/linked.md", "current"),
+            ("pages/marked-history.md", "current"),
+            ("pages/quoted.md", "history"),
+            ("pages/status.md", "history"),
+        ]
+    );
+}
+
+#[test]
+fn also_called_names_are_strong_search_words() {
+    let r = bare(&[
+        ("pages/ferry.md", "# Ferry timetable\n**Also called:** the big boat, E_NO_BERTH / slipway plan; \"cannot dock: no berth\"\n\n## Winter\nTwo sailings a day.\n"),
+        ("pages/toys.md", "# Toys\nA big toy boat and a slipway for the bath.\n"),
+        ("pages/other.md", "# Other\n## Notes\nAlso called: harbour lantern\n"),
+    ]);
+    for (query, exact) in [
+        ("the big boat", true),
+        ("slipway plan", true),
+        ("e_no_berth", true),
+        ("cannot dock: no berth", true),
+        ("big slipway boat", false),
+    ] {
+        let v = r.find(query);
+        assert_eq!(v["hits"][0]["path"], "pages/ferry.md", "{query}");
+        assert_eq!(v["hits"][0]["exact_match"], exact, "{query}");
+    }
+    // Under a subheading, or in an example, the line is ordinary text.
+    assert_eq!(
+        r.find("harbour lantern")["hits"][0]["exact_match"],
+        json!(false)
+    );
+    fs::write(
+        r.wiki.join("pages/other.md"),
+        "# Other\n```\nPage kind: diary\nAlso called: harbour lantern\n```\n",
+    )
+    .unwrap();
+    let v = r.find("harbour lantern");
+    assert_eq!(v["hits"][0]["exact_match"], json!(false));
+    assert_eq!(v["hits"][0]["kind"], "current");
+}
+
+#[test]
+fn a_page_of_several_mebibytes_is_searched_to_its_end() {
+    let entry = "## 2026-01-02 routine\nNothing to report from the workshop today.\n";
+    let text = format!(
+        "# Workshop ledger\n{}## 2026-01-03 kiln\nThe kiln thermocouple failed.\n",
+        entry.repeat(3 * 1024 * 1024 / entry.len() + 1)
+    );
+    let r = bare(&[("pages/workshop-ledger.md", &text)]);
+    let v = r.find("kiln thermocouple");
+    assert_eq!(v["status"], "ok");
+    assert_eq!(v["hits"][0]["heading"], "2026-01-03 kiln");
+    assert_eq!(v["hits"][0]["kind"], "diary");
+}
+
+#[test]
+fn a_wiki_over_the_total_limit_leaves_out_its_largest_files_and_names_them() {
+    let r = bare(&[
+        ("pages/a-small.md", "# Small\nThe kiln door.\n"),
+        ("pages/z-small.md", "# Small too\nThe kiln shelf.\n"),
+        ("sources/raw.md", "# Raw\nThe kiln invoice.\n"),
+    ]);
+    // Sparse files: large to a reader, but not on the disk.
+    for (name, mebibytes) in [("pages/huge.md", 40), ("pages/larger.md", 41)] {
+        let file = fs::File::create(r.wiki.join(name)).unwrap();
+        file.set_len(mebibytes * 1024 * 1024).unwrap();
+    }
+    let v = r.find("kiln");
+    assert_eq!(v["status"], "partial");
+    assert_eq!(v["coverage"]["candidates"], 5);
+    assert_eq!(v["coverage"]["pages_read"], 4);
+    assert_eq!(
+        v["warnings"],
+        json!([
+            "1 files or folders not searched: pages/larger.md: over the 67108864-byte total limit"
+        ])
+    );
+    assert_eq!(v["hits"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn unreadable_places_are_reported_not_skipped_silently() {
+    let r = Repo::new();
+    let outside = r._tmp.path().join("elsewhere");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("secret.md"), "# PRIVATE_SENTINEL\n").unwrap();
+    symlink(&outside, r.wiki.join("linked-folder")).unwrap();
+    symlink(outside.join("secret.md"), r.wiki.join("linked.md")).unwrap();
+    fs::write(r.wiki.join("index.md"), "- [Gone](pages/gone.md)\n").unwrap();
+    let v = r.find("PRIVATE_SENTINEL");
+    assert_eq!(v["hits"], json!([]));
+    assert_eq!(v["status"], "partial");
+    assert_eq!(v["coverage"]["excluded"], 3);
+    let warning = v["warnings"][0].as_str().unwrap();
+    for name in ["linked-folder/", "linked.md", "pages/gone.md"] {
+        assert!(warning.contains(name), "{warning}");
+    }
+}
+
+#[test]
+fn a_contraction_or_possessive_searches_for_its_word_only() {
+    let r = bare(&[
+        ("pages/a.md", "# Grades\nSize S, then T, then M.\n"),
+        ("pages/b.md", "# Orders\nThe foreman’s open orders.\n"),
+    ]);
+    for query in [
+        "what's open",
+        "foreman's orders",
+        "foreman orders",
+        "what’s open",
+    ] {
+        assert_eq!(paths(&r.find(query)), ["pages/b.md"], "{query}");
+    }
 }
