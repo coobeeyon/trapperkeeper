@@ -160,9 +160,10 @@ mod tests {
         }
     }
 
-    /// Saved indexes are used again by later versions of trk. If this fails, the
-    /// same text now has a different index: increase `cache::FORMAT`, or searches
-    /// will use old indexes that no longer fit. Then put the new digest here.
+    /// Saved indexes are used again by later versions of trk. Any edit to this file
+    /// or `words.rs` makes them build new ones, see `cache::CODE`. If this fails
+    /// without such an edit, something else changes what an index holds, and
+    /// `cache::format` has to cover it. Then put the new digest here.
     #[test]
     fn a_changed_index_needs_a_new_cache_format() {
         assert_eq!(

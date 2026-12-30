@@ -14,7 +14,16 @@ serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 pulldown-cmark = { version = "0.13", default-features = false }
 rustix = { version = "1", features = ["fs", "process"] }
+# The engine changes its interface between releases. Only retrieval/model.rs uses it.
+rten = { version = "=0.28.0", default-features = false, features = ["onnx_format", "contrib"] }
+rten-tensor = "=0.28.0"
+# 1.0 no longer reports where a token is in the text, which passages.rs needs.
+# The default features need a C and a C++ compiler.
+tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
 
 [dev-dependencies]
 assert_cmd = "2"
 tempfile = "3"
+
+[profile.release]
+strip = true

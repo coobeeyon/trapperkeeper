@@ -37,6 +37,8 @@ enum Command {
     Prime,
     /// Retrieve bounded, cited passages from this repository's wiki
     Find(cmd::find::Find),
+    /// Prepare the wiki for search by meaning, which `find` uses if a model is configured
+    Prepare(cmd::prepare::Prepare),
     /// Record a usefulness judgment for a logged search
     Feedback(telemetry::Feedback),
     /// Summarize local retrieval telemetry (JSON, no raw queries)
@@ -62,6 +64,7 @@ fn main() {
         },
         Command::Prime => cmd::prime::run(),
         Command::Find(args) => std::process::exit(cmd::find::run(args)),
+        Command::Prepare(args) => cmd::prepare::run(args),
         Command::Feedback(args) => telemetry::feedback(args),
         Command::Telemetry(args) => telemetry::report(args),
     };

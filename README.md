@@ -12,8 +12,8 @@ The installed binary is `trk`.
 ### Prerequisites
 
 - Git
-- Rust and Cargo, installed with [rustup](https://rustup.rs/) or your package
-  manager
+- Rust and Cargo 1.94 or newer, installed with [rustup](https://rustup.rs/) or your
+  package manager
 
 ### Install from GitHub
 
@@ -105,7 +105,8 @@ external URLs or Git history, or follow symlinks. Hidden files and folders are
 passed over, and so is anything an in-tree wiki's `.gitignore` files leave out,
 such as build output, except `sources/`, `index.md` and `toc.md`. A link in
 `index.md` or `toc.md` still brings such a page in. The output says how many files
-and folders Git ignores and names the first few. It works offline and does not use a model, embeddings or a daemon.
+and folders Git ignores and names the first few. It works offline and without a daemon. It searches by words, and also by meaning if
+you give it a model; see [Search by meaning](#search-by-meaning).
 It saves where the words of each page are, so that the next search only goes through
 pages that changed; see [Saved search data](#saved-search-data).
 
@@ -167,7 +168,8 @@ coverage warnings.
 Scores are ordering signals, not confidence or proof. This is lexical matching:
 paraphrases can miss, older sections can rank highly, and a few shared words can
 produce irrelevant lower-ranked results. Read the citation and verify current
-facts before acting. Known-page reads and scoped `rg` remain appropriate.
+facts before acting. The search by meaning helps with paraphrases, but it always
+finds something near, which need not be an answer. Known-page reads and scoped `rg` remain appropriate.
 
 Use `--json` for schema-versioned output. `navigation` is an empty string when no
 index entry points to the page. `--query-stdin` reads one UTF-8 literal
@@ -224,6 +226,65 @@ faster: results are the same without it, and it can be deleted at any time.
 
 Where it cannot be read or written, for instance in a read-only checkout, each search
 goes through all pages. `--no-cache` does the same on purpose and saves nothing.
+
+### Search by meaning
+
+A small language model can turn texts into vectors that are near each other when the
+texts mean similar things. With one, `trk find` ranks pages by words and meaning
+together, and finds a page that uses none of the words of the search. **Without a
+configured model nothing changes**, and `trk` does not mention it.
+
+`trk` never downloads anything. Put two files of
+[bge-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5) in a folder:
+`tokenizer.json`, and `onnx/model.onnx` as `model.onnx` (133 MB, SHA-256
+`828e1496d7fabb79cfa4dcd84fa38625c0d3d21da474a00f08db0f559940cf35`, at revision
+`5c38ec7c405ec4b44b94cc5a9bb96e735b38267a`). Then, in the repository:
+
+```sh
+git config --local trk.modelDir /absolute/path/to/folder
+trk prepare
+```
+
+`--model-dir` overrides `TRK_MODEL_DIR`, then Git `trk.modelDir`; an empty value means
+no model. `--words-only` leaves it out of one search. The settings were measured with
+this model. Another BERT-like one may run, but its results have not been measured.
+
+**When vectors are made.** Each page is cut at its headings and into overlapping
+passages of 336 tokens, and each passage gets a vector.
+
+- `trk prepare` makes all that are missing. It is for the first time, after a very large
+  change, and after a new version or model. A first run takes about 5 minutes for
+  13,000 passages (13 MB of pages). It uses half the processors, at most 4
+  (`--threads`), at low priority, tells how far it is, and saves every 30 seconds, so
+  a stopped run goes on where it was.
+- A search makes up to 64 missing ones itself, within half a second, so that the usual
+  small changes need nothing else. Small wikis never need `trk prepare`.
+- Only one process at a time makes vectors. Other searches do not wait: a page whose
+  vectors are not ready is ranked by its words and the vectors it has.
+- If more than 10% would still be missing, the search uses words only and says so in
+  one warning. It does the same if the model is missing or cannot be used.
+
+**What is saved.** One more file next to the saved search data, `trk-cache/vectors`,
+with about 1.6 KB for each passage and the same permissions. It holds no text, but
+vectors tell something about the text they were made from. A vector is found by the
+SHA-256 digest of the text that the model read, so a changed text never has an old
+vector, and the file is only used with the very model files that made it. Vectors
+of text that is gone are kept until they are 25% of the others, or until the next
+`trk prepare`. The file is not saved above 128 MiB, about 80,000 passages. `--no-cache`
+uses saved vectors, but makes and saves none.
+
+**How pages are ranked.** Half of the score is words, relative to the best page. The
+other half is the similarity of the page's nearest passage, from 1 for the nearest page
+to 0 for the 101st. History loses one standard deviation of similarity, unless the search asks
+about the past. A page whose own name is the search still comes first and the wiki's `log.md` last.
+Diaries get no vectors, because some part of them is near to anything. A page without a
+word of the search is only a result from a similarity of 0.68 on.
+The excerpt shows the passage that did more for the score. Results then have the ranker
+`lexical-v3+meaning-v1`, a score of up to about 1,000, a `similarity`, and in JSON
+`coverage.passages` with the number of passages and of those without a vector.
+
+In a wiki of 460 pages a search takes 0.02 to 0.06 s longer, and about 210 MB of memory
+instead of 70.
 
 ## Private retrieval telemetry
 
@@ -307,6 +368,8 @@ trk setup codex
 trk prime
 trk find "release approval" [--json] [--limit 3] [--max-chars 6000] [--no-cache]
 trk find --query-stdin
+trk find "release approval" [--model-dir <FOLDER>] [--words-only]
+trk prepare [--model-dir <FOLDER>] [--threads 4]
 trk feedback <SEARCH_ID> --outcome useful [--rank 1]
 trk telemetry [--days 7]
 ```

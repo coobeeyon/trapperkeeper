@@ -127,7 +127,9 @@ Language: Rust. Binary: `trk`.
   and `.codex/rules/default.rules`
 - `trk find` — search every `.md` file in the wiki; `toc.md` and `index.md`
   add hints but are not required. Prepared data for unchanged pages is saved
-  in the Git directory; it can always be rebuilt and never changes the results
+  in the Git directory; it can always be rebuilt and never changes the results.
+  With a configured model it ranks by words and meaning together
+- `trk prepare` — make the vectors that search by meaning needs
 - `trk prime` — output wiki context for coding-agent hook injection
 
 ### Integration

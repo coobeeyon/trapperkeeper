@@ -1,13 +1,20 @@
 pub mod cache;
 pub mod corpus;
 mod index;
+pub mod meaning;
+mod model;
+mod passages;
 mod profile;
+mod store;
+mod vectors;
+mod words;
 use corpus::{Corpus, Page};
 use index::Index;
 use profile::{Kind, Profile};
 use serde::Serialize;
 use std::cell::LazyCell;
 use std::collections::BTreeSet;
+use words::{each_term, lower, terms_in, tokens, STOP_WORDS};
 
 pub const RANKER: &str = "lexical-v3";
 
@@ -34,14 +41,6 @@ const PHRASE_BODY: usize = 2;
 const PASSAGE_FIELD: usize = 8;
 const MOST_PER_TERM: usize = 2 * PASSAGE_FIELD;
 
-/// Lowercases text that is about to be searched. Every look at page text goes
-/// through here, so that tests can count how much text a search handles.
-fn lower(s: &str) -> String {
-    #[cfg(test)]
-    tests::HANDLED.with(|n| n.set(n.get() + s.len()));
-    s.to_lowercase()
-}
-
 /// Passes characters on, counted in tests like the text in `lower`.
 fn looked_at<T>(chars: impl Iterator<Item = T>) -> impl Iterator<Item = T> {
     chars.inspect(|_| {
@@ -58,76 +57,6 @@ fn lines(text: &str) -> impl Iterator<Item = &str> {
 
 pub fn normalize(s: &str) -> String {
     lower(s).split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Words too common to search for.
-const STOP_WORDS: [&str; 54] = [
-    "a", "an", "the", "is", "are", "was", "were", "how", "what", "where", "when", "why", "who",
-    "do", "does", "did", "i", "we", "you", "to", "of", "for", "in", "on", "and", "or", "it",
-    "this", "that", "with", "can", "my", "which", "be", "been", "has", "have", "had", "from", "by",
-    "at", "as", "if", "there", "so", "our", "your", "me", "any", "anyone", "many", "much",
-    "should", "not",
-];
-
-/// Splits lowercase text into runs of letters, digits and `_-./`. The ending of
-/// a contraction or possessive is no word: "what's" gives "what", not "s".
-fn tokens(lowercase: &str) -> impl Iterator<Item = &str> {
-    const APOSTROPHES: [char; 2] = ['\'', '’'];
-    lowercase
-        .split(|c: char| !(c.is_alphanumeric() || "_-./".contains(c) || APOSTROPHES.contains(&c)))
-        .flat_map(|word| {
-            let mut follows_letters = false;
-            word.split(APOSTROPHES).map(move |part| {
-                let end = part
-                    .find(|c: char| !c.is_alphanumeric())
-                    .unwrap_or(part.len());
-                let is_ending = follows_letters
-                    && ["s", "t", "m", "d", "re", "ve", "ll"].contains(&&part[..end]);
-                follows_letters = part.ends_with(char::is_alphanumeric);
-                if is_ending {
-                    &part[end..]
-                } else {
-                    part
-                }
-            })
-        })
-}
-
-/// Calls `f` with every search term in lowercase text, stop words included.
-fn each_term<'a>(lowercase: &'a str, mut f: impl FnMut(&'a str)) {
-    for token in tokens(lowercase) {
-        let token = token.trim_matches(['.', '/', '-', '_']);
-        let compound = token.contains(['-', '_', '/', '.']);
-        let parts = token.split(['-', '_', '/', '.']).filter(|_| compound);
-        for t in std::iter::once(token).chain(parts) {
-            if t.is_empty() {
-                continue;
-            }
-            // A deliberately small inflection fold, not synonym expansion.
-            // Preserve identifiers and endings such as status/business/analysis.
-            f(
-                if t.len() > 4
-                    && t.bytes().all(|c| c.is_ascii_alphabetic())
-                    && !["ss", "us", "is"].iter().any(|suffix| t.ends_with(suffix))
-                {
-                    t.strip_suffix('s').unwrap_or(t)
-                } else {
-                    t
-                },
-            );
-        }
-    }
-}
-
-/// The search terms in lowercase text.
-fn terms_in(lowercase: &str) -> BTreeSet<&str> {
-    let mut result = BTreeSet::new();
-    each_term(lowercase, |t| {
-        if !STOP_WORDS.contains(&t) {
-            result.insert(t);
-        }
-    });
-    result
 }
 
 pub fn terms(s: &str) -> BTreeSet<String> {
@@ -190,6 +119,9 @@ pub struct Hit {
     pub exact_match: bool,
     pub score: usize,
     pub excerpt_truncated: bool,
+    /// How near in meaning the page's best passage is to the search, up to 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub similarity: Option<f32>,
     #[serde(skip)]
     preference: usize,
     #[serde(skip)]
@@ -452,9 +384,13 @@ fn passage(section: &str, places: &[(usize, usize)], wanted: &Wanted) -> Passage
     })
 }
 
-/// The matching pages, best first, and warnings about the pages themselves.
-/// `indexes` holds the index of each page's text.
-pub fn rank(corpus: &Corpus, indexes: &[Index], query: &str) -> (Vec<Hit>, Vec<String>) {
+/// The matching pages, best first, warnings about the pages themselves, and what
+/// each page says about itself. `indexes` holds the index of each page's text.
+pub fn rank(
+    corpus: &Corpus,
+    indexes: &[Index],
+    query: &str,
+) -> (Vec<Hit>, Vec<String>, Vec<Profile>) {
     let query = normalize(query);
     let mut wanted = Wanted {
         terms: terms(&query),
@@ -538,7 +474,7 @@ pub fn rank(corpus: &Corpus, indexes: &[Index], query: &str) -> (Vec<Hit>, Vec<S
             .then(a.path.cmp(&b.path))
             .then(a.line_start.cmp(&b.line_start))
     });
-    (hits, warnings)
+    (hits, warnings, profiles)
 }
 
 /// Lines near the top of a page that date it or tell its status.
@@ -756,6 +692,7 @@ fn rank_page(
         navigation: nav.map_or(String::new(), |n| format!("{}:{}", n.file, n.line)),
         kind: *kind,
         excerpt_truncated: snippet.start > 0 || snippet.end < section.len(),
+        similarity: None,
         excerpt: section[snippet.start..snippet.end].into(),
         context: context(&page.text),
         partial_match: matched.len() < wanted.terms.len(),
