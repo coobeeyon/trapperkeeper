@@ -1455,3 +1455,92 @@ fn long_names_of_excluded_files_do_not_use_up_a_small_budget() {
         .assert()
         .success();
 }
+
+#[test]
+fn a_diary_that_holds_the_answer_is_not_buried_unless_it_is_the_root_log() {
+    let entries = "## 2026-01-02 database\nWe chose postgres because backups are simple.\n\
+                   ## 2026-01-03 colours\nNothing decided.\n";
+    let notes = "# Notes\nPeople choose the tools they use, and chose lunch.\n";
+    let r = bare(&[
+        ("pages/decisions.md", &format!("# Decision log\n{entries}")),
+        ("log.md", &format!("# Decision log\n{entries}")),
+        ("pages/a.md", notes),
+        ("pages/b.md", notes),
+        (
+            "pages/c.md",
+            "# Meetings\nThe decision log is read aloud, says the decision log.\n",
+        ),
+    ]);
+    let found = r.find("why we chose postgres for backups");
+    assert_eq!(found["hits"][0]["path"], "pages/decisions.md");
+    assert_eq!(found["hits"][0]["kind"], "diary");
+    assert_eq!(
+        paths(&attempt(&r, "why we chose postgres for backups").1).last(),
+        Some(&"log.md")
+    );
+    // Its exact title is a name, but the root log stays last.
+    let (_, v) = attempt(&r, "decision log");
+    assert_eq!(paths(&v), ["pages/decisions.md", "pages/c.md", "log.md"]);
+}
+
+#[test]
+fn ignored_pages_are_named_in_the_output_and_navigation_is_always_read() {
+    let r = bare(&[
+        ("pages/kept.md", "# Kept\nThe harbour gauge.\n"),
+        ("pages/zebra.local.md", "# Zebra\nThe zebra crossing.\n"),
+        ("pages/linked.md", "# Linked\nText.\n"),
+    ]);
+    let text = |q: &str, code: i32| {
+        let out = r
+            .cmd()
+            .args(["find", q, "--no-telemetry"])
+            .assert()
+            .code(code);
+        String::from_utf8(out.get_output().stdout.clone()).unwrap()
+    };
+    fs::write(r.root.join(".gitignore"), "*.local.md\n").unwrap();
+    let shown = "1 ignored by Git (pages/zebra.local.md)";
+    assert!(text("zebra", 3).contains(shown), "{}", text("zebra", 3));
+    assert!(text("harbour", 0).contains(shown));
+    let v = r.find("harbour");
+    assert_eq!(v["coverage"]["ignored"], 1);
+    assert_eq!(v["coverage"]["ignored_names"], "pages/zebra.local.md");
+
+    // Nothing but ignored pages: say so instead of "no files".
+    fs::write(r.root.join(".gitignore"), "/wiki/*\n").unwrap();
+    let error = text("harbour", 1);
+    assert!(error.contains("1 ignored by Git (pages)"), "{error}");
+
+    // The index is read all the same, and brings in what it links to.
+    fs::write(
+        r.wiki.join("index.md"),
+        "- **slipway plan** — [Linked](pages/linked.md)\n",
+    )
+    .unwrap();
+    fs::write(
+        r.wiki.join("toc.md"),
+        "- [Kept](pages/kept.md) — tide tables\n",
+    )
+    .unwrap();
+    assert_eq!(
+        r.find("slipway plan")["hits"][0]["navigation"],
+        "index.md:1"
+    );
+    assert_eq!(r.find("tide tables")["hits"][0]["navigation"], "toc.md:1");
+    assert!(text("slipway plan", 0).contains("1 ignored by Git (pages)"));
+}
+
+#[test]
+fn excluded_and_ignored_names_together_fit_a_small_budget() {
+    let r = bare(&[("pages/good.md", "# Good\nThe kiln door.\n")]);
+    for i in 0..4 {
+        let long = "n".repeat(190);
+        fs::write(r.wiki.join(format!("pages/{i}{long}.md")), [0xff]).unwrap();
+        fs::write(r.wiki.join(format!("pages/{i}{long}.tmp.md")), "kiln").unwrap();
+    }
+    fs::write(r.root.join(".gitignore"), "*.tmp.md\n").unwrap();
+    r.cmd()
+        .args(["find", "kiln", "--max-chars", "1024", "--no-telemetry"])
+        .assert()
+        .success();
+}

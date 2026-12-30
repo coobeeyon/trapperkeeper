@@ -21,6 +21,8 @@ const HEADING_TERMS: usize = 12;
 /// Share of its score, in percent, that history keeps unless the search asks
 /// about the past.
 const HISTORY_PERCENT: usize = 60;
+/// The same for a diary, which mentions a little of everything.
+const DIARY_PERCENT: usize = 40;
 /// Extra weight for neighbouring query words that are neighbours here too.
 const PHRASE_HEADING: usize = 4;
 const PHRASE_BODY: usize = 2;
@@ -166,7 +168,7 @@ pub struct Hit {
     anchored: bool,
     #[serde(skip)]
     named: Named,
-    /// A diary, in a search that does not ask about the past.
+    /// The root log, in a search that does not ask about the past.
     #[serde(skip)]
     last: bool,
 }
@@ -176,7 +178,8 @@ pub struct Hit {
 enum Named {
     No,
     /// An older page that somebody gave this very name, in "Also called:" or
-    /// index.md. Its title alone does not count.
+    /// index.md. Its title alone does not count, except for a diary: that is
+    /// what people call it by, and no current page replaces it.
     Older,
     /// A current page or one of its sections, or the path of any page.
     Yes,
@@ -528,9 +531,13 @@ fn rank_page(
         .min_by_key(|(_, exact, found)| (!exact, found.is_empty()));
     let nav = reported.map(|(n, _, _)| *n);
     let nav_exact = reported.is_some_and(|(_, exact, _)| *exact);
-    let given_name = nav_exact || is_one_of(query, aliases);
+    let title_exact = exact(query, title);
+    let root_log = *kind == Kind::Diary && page.path == profile::LOG;
+    let given_name = nav_exact
+        || is_one_of(query, aliases)
+        || (title_exact && *kind == Kind::Diary && !root_log);
     let path_exact = exact(query, &page.path);
-    let page_exact = given_name || path_exact || exact(query, title);
+    let page_exact = given_name || path_exact || title_exact;
     let mut best: Option<Hit> = None;
     for section in starts.windows(2) {
         let (start, end) = (section[0], section[1]);
@@ -576,8 +583,13 @@ fn rank_page(
         }
         score += PHRASE_HEADING * phrases.score(heading) * header_field / HEADING_FIELD
             + PHRASE_BODY * phrases.score(&snippet.text);
-        if *kind == Kind::History && !past {
-            score = score * HISTORY_PERCENT / 100;
+        if !past {
+            let percent = match kind {
+                Kind::Current => 100,
+                Kind::History => HISTORY_PERCENT,
+                Kind::Diary => DIARY_PERCENT,
+            };
+            score = score * percent / 100;
         }
         let exact_match = page_exact || exact(query, heading);
         let hit = Hit {
@@ -606,7 +618,7 @@ fn rank_page(
             } else {
                 Named::No
             },
-            last: *kind == Kind::Diary && !past,
+            last: root_log && !past,
             score,
             preference: nav.map_or(usize::MAX, |n| n.preference),
         };
@@ -683,7 +695,7 @@ mod tests {
                 }],
                 warnings: vec![],
                 excluded: 0,
-                ignored: 0,
+                ignored: Default::default(),
                 bytes,
                 candidates: 1,
                 fingerprint: String::new(),

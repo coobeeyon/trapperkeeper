@@ -193,8 +193,12 @@ impl Reader {
                     kind => kind,
                 };
                 let is_page = path.extension().is_some_and(|e| e == "md");
-                if ignored.contains(&path) && !path.starts_with(RAW_SOURCES) {
-                    found.ignored += usize::from(is_page || kind == FileType::Directory);
+                let always_read = path.starts_with(RAW_SOURCES)
+                    || NAVIGATION.iter().any(|n| path == Path::new(n));
+                if ignored.contains(&path) && !always_read {
+                    if is_page || kind == FileType::Directory {
+                        found.ignored.push(path);
+                    }
                 } else if kind == FileType::Directory {
                     if path.components().count() > WALK_DEPTH_LIMIT {
                         found
@@ -228,7 +232,7 @@ struct Discovery {
     /// Places the walk could not look into.
     unlisted: Vec<(String, String)>,
     /// Pages and folders passed over because Git ignores them.
-    ignored: usize,
+    ignored: Vec<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -255,7 +259,7 @@ pub struct Corpus {
     pub warnings: Vec<String>,
     pub excluded: usize,
     /// Pages and folders passed over because Git ignores them.
-    pub ignored: usize,
+    pub ignored: Ignored,
     pub bytes: usize,
     pub candidates: usize,
     pub fingerprint: String,
@@ -311,6 +315,24 @@ pub fn first_few(items: &[String]) -> String {
         text += &format!("; and {} more", items.len() - NAMED_IN_WARNINGS);
     }
     text
+}
+
+/// Pages and folders passed over because Git ignores them.
+#[derive(Default)]
+pub struct Ignored {
+    pub count: usize,
+    /// The first few of them.
+    pub names: String,
+}
+
+impl std::fmt::Display for Ignored {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{} ignored by Git", self.count)?;
+        if !self.names.is_empty() {
+            write!(f, " ({})", self.names)?;
+        }
+        Ok(())
+    }
 }
 
 /// Files and folders left out of the search, with reasons.
@@ -409,13 +431,23 @@ pub fn load(root: &Path, ignored: &BTreeSet<PathBuf>) -> Result<Corpus, String> 
         pages: vec![],
         warnings: vec![],
         excluded: 0,
-        ignored: 0,
+        ignored: Ignored::default(),
         bytes: 0,
         candidates: 0,
         fingerprint: String::new(),
     };
     let mut discovery = reader.discover(ignored)?;
-    corpus.ignored = discovery.ignored;
+    discovery.ignored.sort();
+    corpus.ignored = Ignored {
+        count: discovery.ignored.len(),
+        names: first_few(
+            &discovery
+                .ignored
+                .iter()
+                .map(|path| short_name(&path.to_string_lossy()))
+                .collect::<Vec<_>>(),
+        ),
+    };
     let mut exclusions = Exclusions::default();
     for (place, reason) in &discovery.unlisted {
         exclusions.add(place, reason);
@@ -424,7 +456,10 @@ pub fn load(root: &Path, ignored: &BTreeSet<PathBuf>) -> Result<Corpus, String> 
         let reasons = exclusions
             .warning()
             .map_or(String::new(), |w| format!("; {w}"));
-        return Err(format!("wiki folder has no .md files{reasons}"));
+        return Err(format!(
+            "wiki folder has no .md files to search, {}{reasons}",
+            corpus.ignored
+        ));
     }
     let mut hints = Hints::new();
     let mut fingerprints = String::new();

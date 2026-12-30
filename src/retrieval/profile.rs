@@ -51,7 +51,7 @@ const DIARY_NAMES: [&str; 7] = [
     "diary",
 ];
 /// trk's own diary, whatever its headings look like.
-const LOG: &str = "log.md";
+pub const LOG: &str = "log.md";
 /// What a status statement says of a page that is no longer current.
 const HISTORY_STATUS: [&str; 8] = [
     "historical",

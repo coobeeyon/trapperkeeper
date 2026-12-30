@@ -103,8 +103,9 @@ every `.md` file in the wiki folder and its subfolders, linked or not, so a page
 needs no entry anywhere to be found. It does not search conversation history,
 external URLs or Git history, or follow symlinks. Hidden files and folders are
 passed over, and so is anything an in-tree wiki's `.gitignore` files leave out,
-such as build output, except `sources/`. A link in `index.md` or `toc.md` still
-brings such a page in. It works offline and does not use a model, embeddings, daemon or persistent index.
+such as build output, except `sources/`, `index.md` and `toc.md`. A link in
+`index.md` or `toc.md` still brings such a page in. The output says how many files
+and folders Git ignores and names the first few. It works offline and does not use a model, embeddings, daemon or persistent index.
 
 `index.md` and `toc.md` are optional. Where they exist, their entries are hints:
 the phrases on an `index.md` line count as names of the page it links to, and a
@@ -128,10 +129,12 @@ Page kind: current
   before an older page.
 - **`Page kind:`** is `current`, `history` (superseded or archived text) or `diary`
   (a running log). History keeps 60% of its score, so it ranks below current pages
-  unless it matches clearly better. A diary comes after every other matching page,
-  unless the search is exactly its path or one of its other names. Both rules are
-  off when the search asks about the past with a word such as "history", "old",
-  "previous" or "earlier". Any other value gives a warning and counts as `current`.
+  unless it matches clearly better. A diary keeps 40%, but a search for exactly its
+  title counts as one of its other names. The wiki's own `log.md` comes after every
+  other matching page, unless the search is exactly its path or one of its other
+  names. These rules are off when the search asks about the past with a word such
+  as "history", "old", "previous" or "earlier". Any other value gives a warning and
+  counts as `current`.
 
 Capitals do not matter, and either line may be a list item, a quote or have a bold
 label. Lines inside fenced code are ignored. Without a `Page kind:` line the kind
