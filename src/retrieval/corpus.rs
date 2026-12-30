@@ -7,7 +7,12 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
+/// Limit for one linked page.
 pub const FILE_LIMIT: usize = 1024 * 1024;
+/// Limit for index.md and toc.md at the wiki root. They route every search, so
+/// they get more room than a page, but still count towards `CORPUS_LIMIT`.
+const NAVIGATION_FILE_LIMIT: usize = 4 * 1024 * 1024;
+const NAVIGATION_LINK_LIMIT: usize = 10_000;
 const CORPUS_LIMIT: usize = 64 * 1024 * 1024;
 const PAGE_LIMIT: usize = 2000;
 
@@ -50,7 +55,7 @@ impl Reader {
         Ok(Self { dir })
     }
 
-    pub fn read(&self, path: &Path) -> Result<String, String> {
+    pub fn read(&self, path: &Path, limit: usize) -> Result<String, String> {
         let parts: Vec<_> = path.components().collect();
         if parts.is_empty() || parts.iter().any(|c| !matches!(c, Component::Normal(_))) {
             return Err("not a relative contained path".into());
@@ -66,8 +71,14 @@ impl Reader {
             dir = fd.into();
         }
         let before = dir.metadata().map_err(|e| e.to_string())?;
-        if !before.is_file() || before.len() > FILE_LIMIT as u64 {
-            return Err("not a regular file within 1 MiB".into());
+        if !before.is_file() {
+            return Err("not a regular file".into());
+        }
+        if before.len() > limit as u64 {
+            return Err(format!(
+                "{} bytes is over the {limit}-byte limit",
+                before.len()
+            ));
         }
         #[cfg(unix)]
         {
@@ -78,11 +89,11 @@ impl Reader {
         }
         let mut bytes = Vec::new();
         (&mut dir)
-            .take((FILE_LIMIT + 1) as u64)
+            .take((limit + 1) as u64)
             .read_to_end(&mut bytes)
             .map_err(|e| e.to_string())?;
         let after = dir.metadata().map_err(|e| e.to_string())?;
-        if bytes.len() > FILE_LIMIT
+        if bytes.len() > limit
             || before.len() != after.len()
             || before.modified().ok() != after.modified().ok()
         {
@@ -162,20 +173,20 @@ pub fn load(root: &Path) -> Result<Corpus, String> {
     };
     let mut refs: BTreeMap<PathBuf, Vec<Nav>> = BTreeMap::new();
     let mut fingerprints = String::new();
-    let mut navigation_read = 0;
+    let mut unread = vec![];
     for name in ["index.md", "toc.md"] {
-        let text = match reader.read(Path::new(name)) {
+        let text = match reader.read(Path::new(name), NAVIGATION_FILE_LIMIT) {
             Ok(text) => text,
-            Err(_) => {
+            Err(reason) => {
                 corpus.excluded += 1;
-                corpus
-                    .warnings
-                    .push(format!("{name}: unavailable, unsafe or oversized"));
+                corpus.warnings.push(format!(
+                    "ALL {name} ROUTING IS LOST: {name} was not read ({reason}). Its search phrases, and pages linked only there, were not searched"
+                ));
+                unread.push(format!("{name}: {reason}"));
                 continue;
             }
         };
         corpus.bytes += text.len();
-        navigation_read += 1;
         fingerprints.push_str(&digest(text.as_bytes()));
         let mut previous_line = 0;
         let mut preference = 0;
@@ -188,8 +199,11 @@ pub fn load(root: &Path) -> Result<Corpus, String> {
                 continue;
             };
             links += 1;
-            if links > 10000 {
+            if links > NAVIGATION_LINK_LIMIT {
                 corpus.excluded += 1;
+                corpus.warnings.push(format!(
+                    "PART OF {name} ROUTING IS LOST: links after the first {NAVIGATION_LINK_LIMIT} were not searched"
+                ));
                 break;
             }
             // Remote/source links are pointers, not part of the declared Markdown corpus.
@@ -232,8 +246,11 @@ pub fn load(root: &Path) -> Result<Corpus, String> {
             preference += 1;
         }
     }
-    if navigation_read == 0 {
-        return Err("neither index.md nor toc.md could be safely read".into());
+    if unread.len() == 2 {
+        return Err(format!(
+            "neither index.md nor toc.md could be safely read ({})",
+            unread.join("; ")
+        ));
     }
     corpus.candidates = refs.len();
     let mut budget_exhausted = false;
@@ -242,7 +259,7 @@ pub fn load(root: &Path) -> Result<Corpus, String> {
             corpus.excluded += 1;
             continue;
         }
-        let text = match reader.read(&path) {
+        let text = match reader.read(&path, FILE_LIMIT) {
             Ok(text) => text,
             Err(_) => {
                 corpus.excluded += 1;
