@@ -98,30 +98,77 @@ trk prime
 ## Finding compiled knowledge
 
 `trk find "release approval"` searches the local wiki discovered from the
-current repository (including subdirectories and both storage modes). It follows
-only direct Markdown links in `index.md` and `toc.md`, not recursive links,
-unlinked pages, raw sources, conversation history, external URLs or Git history.
-It works offline and does not use a model, embeddings, daemon or persistent index.
-Navigation therefore remains the maintained front door to the corpus.
+current repository (including subdirectories and both storage modes). It reads
+every `.md` file in the wiki folder and its subfolders, linked or not, so a page
+needs no entry anywhere to be found. It does not search conversation history,
+external URLs or Git history, or follow symlinks. Hidden files and folders are
+passed over, and so is anything an in-tree wiki's `.gitignore` files leave out,
+such as build output, except `sources/`, `index.md` and `toc.md`. A link in
+`index.md` or `toc.md` still brings such a page in. The output says how many files
+and folders Git ignores and names the first few. It works offline and does not use a model, embeddings, daemon or persistent index.
 
-The deterministic `lexical-v2` ranker uses index aliases, page titles, headings
-and visible passage terms, with logarithmic corpus rarity weighting. Exact
-multiword aliases and identifiers receive priority. Other results favor actual
-passage evidence over navigation-only matches, then weighted relevance rather
-than raw matched-word counts. Leading bold record labels receive a topic boost.
-Bounded overlapping windows reach matches deep inside long paragraphs; reported
-`passage_terms` describe only the returned excerpt, not distant words in its
-section. A conservative trailing-s fold matches simple English plurals; it is
+`index.md` and `toc.md` are optional. Where they exist, their entries are hints:
+the phrases on an `index.md` line count as names of the page it links to, and a
+`toc.md` line adds a little. The two files themselves are not results.
+
+A page can describe itself with two optional lines, placed before its first
+subheading:
+
+```markdown
+# Release workflow
+
+Also called: shipping, deploy-prod, "cannot publish: missing approval"
+Page kind: current
+```
+
+- **`Also called:`** lists other names people may search for, separated by commas,
+  semicolons or ` / `: nicknames, error text, commands. Put a name that contains a
+  separator in quotes or backticks. The words count as much as a heading. A search
+  for exactly one of the names, brackets and punctuation included, puts the page
+  first; only a current page whose own name, title or heading is the same comes
+  before an older page.
+- **`Page kind:`** is `current`, `history` (superseded or archived text) or `diary`
+  (a running log). History keeps 60% of its score, so it ranks below current pages
+  unless it matches clearly better. A diary keeps 40%, but a search for exactly its
+  title counts as one of its other names. The wiki's own `log.md` comes after every
+  other matching page, unless the search is exactly its path or one of its other
+  names. These rules are off when the search asks about the past with a word such
+  as "history", "old", "previous" or "earlier". Any other value gives a warning and
+  counts as `current`.
+
+Capitals do not matter, and either line may be a list item, a quote or have a bold
+label. Lines inside fenced code are ignored. Without a `Page kind:` line the kind
+is guessed, and a page is taken as current when in doubt:
+
+- **Diary:** `log.md`, and pages named as a log, ledger, journal or diary whose
+  headings are mostly dated.
+- **History:** files in `sources/`; pages whose file name ends in "history" or
+  "archive", or that are in a folder of that name; and pages whose first line or
+  `Status:` line is a statement such as "Superseded by the new plan" or
+  "Historical snapshot".
+
+The deterministic `lexical-v3` ranker adds up matches in the passage, its heading,
+the page title, the page's other names, and its opening text and file name, with
+logarithmic corpus rarity weighting. Query words that are neighbours in the text
+too count extra. Exact multiword names and identifiers receive priority. Other
+results favor actual passage evidence over matches in names only, then weighted
+relevance rather than raw matched-word counts. Leading bold record labels receive
+a topic boost. Bounded overlapping windows reach matches deep inside long
+paragraphs; reported `passage_terms` describe only the returned excerpt, not
+distant words in its section. A conservative trailing-s fold matches simple
+English plurals, and the ending of a contraction or possessive is dropped; it is
 not a general stemmer or synonym model. Scores are not comparable across ranker
 versions; telemetry records the version for before/after analysis.
-It returns one section per page, deduplicated, with source path/lines, navigation
-origin, SHA-256 digest, dates/status context where present, and coverage warnings.
+It returns one section per page, deduplicated, with source path/lines, page kind,
+navigation origin if any, SHA-256 digest, dates/status context where present, and
+coverage warnings.
 Scores are ordering signals, not confidence or proof. This is lexical matching:
 paraphrases can miss, older sections can rank highly, and a few shared words can
 produce irrelevant lower-ranked results. Read the citation and verify current
 facts before acting. Known-page reads and scoped `rg` remain appropriate.
 
-Use `--json` for schema-versioned output. `--query-stdin` reads one UTF-8 literal
+Use `--json` for schema-versioned output. `navigation` is an empty string when no
+index entry points to the page. `--query-stdin` reads one UTF-8 literal
 query instead of a positional argument; neither form executes the query.
 Limits: 1,024 query characters / 64 words; 1–10 results (default 3); rendered
 output 1,024–12,000 Unicode characters (default 6,000), **not model tokens**.
@@ -130,17 +177,21 @@ budget, even all results at a small budget; `matched_pages` and `truncated`
 distinguish this from a miss. Unusable metadata budgets return an error.
 
 Exit codes: 0 = results or partial coverage (inspect `hits`); 3 = no match in
-complete declared coverage; 2 = invalid input/budget; 1 = unavailable wiki.
+complete declared coverage; 2 = invalid input/budget; 1 = unavailable wiki, which
+includes a wiki folder without any `.md` file.
 An empty `partial` result does not prove that knowledge is absent.
 
-Reads are bounded to 1 MiB per page, 4 MiB each for the root `index.md` and
-`toc.md`, 2,000 targets, 64 MiB accepted corpus,
-10,000 navigation links per navigation file, 64 entries per target across both
-navigation files, and 4 KiB per navigation entry. Exceeding a
-limit marks coverage partial. A navigation file that cannot be read, or has too
-many links, also gets a warning saying that its routing is lost.
-Non-UTF-8, nonregular, hard-linked, symlinked and
-traversing targets are excluded. Descriptor-relative reads prevent linked pages
+One search reads at most 64 MiB, rejected files included, and 10,000 pages. There is no separate limit per
+page. In a larger wiki the largest files are left out first, and files in
+`sources/` before any page. The folder walk stops at 100,000 entries or 16 levels.
+The root `index.md` and `toc.md` are bounded to 4 MiB each, 10,000 links per file,
+64 entries per target across both files, and 4 KiB per entry. A navigation file
+that cannot be read, or has too many links, gets a warning saying that its routing
+is lost; the pages are still searched.
+Non-UTF-8, nonregular, hard-linked and symlinked files, symlinked folders and
+traversing link targets are excluded. Nothing is left out silently: every excluded
+file or folder is counted, marks coverage partial, and the first few are named in
+a warning with the reason. Descriptor-relative reads prevent pages
 from escaping the configured canonical wiki root. The configured path must be
 repository-relative without `..`, and its canonical root must remain within
 the repository (including in orphan mode). External wiki-root symlinks are

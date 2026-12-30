@@ -89,6 +89,17 @@ dozens of tool calls. Pages should include retrieval hooks near the top:
 concepts, key files, commands/config, and "useful when" cues that help an
 agent decide whether the page is worth reading.
 
+Two optional lines before the first subheading tell `trk find` about the page:
+
+```
+Also called: <other name>, <another name>
+Page kind: current | history | diary
+```
+
+`Also called:` holds the words people search for that the page does not use
+itself. `Page kind:` keeps older records and running logs searchable but below
+current pages; without it the kind is guessed from names and headings.
+
 #### sources/
 
 Raw materials that are generated or assembled and have no other home.
@@ -114,6 +125,8 @@ Language: Rust. Binary: `trk`.
 - `trk setup claude` — wire hooks into `.claude/settings.local.json`
 - `trk setup codex` — wire hooks into `.codex/config.toml`, `.codex/hooks.json`,
   and `.codex/rules/default.rules`
+- `trk find` — search every `.md` file in the wiki; `toc.md` and `index.md`
+  add hints but are not required
 - `trk prime` — output wiki context for coding-agent hook injection
 
 ### Integration
