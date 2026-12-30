@@ -6,7 +6,8 @@
 use pulldown_cmark::{Event, Parser, Tag};
 use rustix::fs::{open, openat, statat, AtFlags, Dir, FileType, Mode, OFlags};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read;
@@ -23,9 +24,9 @@ const NAVIGATION_LINK_LIMIT: usize = 10_000;
 /// Bounds on the walk itself, whatever kind of files it meets.
 const WALK_ENTRY_LIMIT: usize = 100_000;
 const WALK_DEPTH_LIMIT: usize = 16;
-/// Files left out are named in warnings, up to this many.
-const NAMED_EXCLUSIONS: usize = 3;
-const NAMED_EXCLUSION_CHARS: usize = 200;
+/// Warnings name this many files, and this much of each name.
+const NAMED_IN_WARNINGS: usize = 3;
+const NAME_CHARS: usize = 60;
 const NAVIGATION: [&str; 2] = ["index.md", "toc.md"];
 /// Where trk's layout keeps raw source material, as opposed to written pages.
 const RAW_SOURCES: &str = "sources";
@@ -36,6 +37,8 @@ pub fn digest(bytes: &[u8]) -> String {
 
 pub struct Reader {
     dir: File,
+    /// Everything read so far, including files that were then rejected.
+    bytes_read: Cell<usize>,
 }
 
 impl Reader {
@@ -66,7 +69,10 @@ impl Reader {
                 _ => return Err("wiki root must be canonical".into()),
             }
         }
-        Ok(Self { dir })
+        Ok(Self {
+            dir,
+            bytes_read: Cell::new(0),
+        })
     }
 
     /// Opens a path below the root one component at a time, so that no
@@ -119,6 +125,7 @@ impl Reader {
             .take((limit + 1) as u64)
             .read_to_end(&mut bytes)
             .map_err(|e| e.to_string())?;
+        self.bytes_read.set(self.bytes_read.get() + bytes.len());
         let after = dir.metadata().map_err(|e| e.to_string())?;
         if bytes.len() > limit
             || before.len() != after.len()
@@ -130,9 +137,9 @@ impl Reader {
     }
 
     /// Every .md file under the wiki root, without following symlinks or
-    /// entering hidden folders. A symlink that would have led to pages is
+    /// entering hidden or ignored folders. A symlink that would have led to pages is
     /// reported, not silently missed.
-    fn discover(&self) -> Result<Discovery, String> {
+    fn discover(&self, ignored: &BTreeSet<PathBuf>) -> Result<Discovery, String> {
         let mut found = Discovery::default();
         let mut entries = 0;
         let mut folders = vec![PathBuf::new()];
@@ -148,22 +155,25 @@ impl Reader {
                 Ok(listed) => listed,
                 Err(e) if at_root => return Err(e),
                 Err(e) => {
-                    found.unlisted.push(format!("{}/: {e}", folder.display()));
+                    found.unlisted.push((format!("{}/", folder.display()), e));
                     continue;
                 }
             };
             for entry in listing {
                 entries += 1;
                 if entries > WALK_ENTRY_LIMIT {
-                    found
-                        .unlisted
-                        .push(format!("files after the first {WALK_ENTRY_LIMIT}"));
+                    found.unlisted.push((
+                        format!("files after the first {WALK_ENTRY_LIMIT}"),
+                        "too many files".into(),
+                    ));
                     return Ok(found);
                 }
                 let entry = match entry {
                     Ok(entry) => entry,
                     Err(e) => {
-                        found.unlisted.push(format!("{}/: {e}", folder.display()));
+                        found
+                            .unlisted
+                            .push((format!("{}/", folder.display()), e.to_string()));
                         break;
                     }
                 };
@@ -183,11 +193,13 @@ impl Reader {
                     kind => kind,
                 };
                 let is_page = path.extension().is_some_and(|e| e == "md");
-                if kind == FileType::Directory {
+                if ignored.contains(&path) && !path.starts_with(RAW_SOURCES) {
+                    found.ignored += usize::from(is_page || kind == FileType::Directory);
+                } else if kind == FileType::Directory {
                     if path.components().count() > WALK_DEPTH_LIMIT {
                         found
                             .unlisted
-                            .push(format!("{}/: nested too deeply", path.display()));
+                            .push((format!("{}/", path.display()), "nested too deeply".into()));
                         continue;
                     }
                     folders.push(path);
@@ -198,9 +210,9 @@ impl Reader {
                 } else if kind == FileType::Symlink
                     && stat(AtFlags::empty()).is_ok_and(|(kind, _)| kind == FileType::Directory)
                 {
-                    found.unlisted.push(format!(
-                        "{}/: symlinked folder not followed",
-                        path.display()
+                    found.unlisted.push((
+                        format!("{}/", path.display()),
+                        "symlinked folder not followed".into(),
                     ));
                 }
             }
@@ -214,7 +226,9 @@ struct Discovery {
     /// Pages with their sizes when listed.
     files: BTreeMap<PathBuf, u64>,
     /// Places the walk could not look into.
-    unlisted: Vec<String>,
+    unlisted: Vec<(String, String)>,
+    /// Pages and folders passed over because Git ignores them.
+    ignored: usize,
 }
 
 #[derive(Clone)]
@@ -240,6 +254,8 @@ pub struct Corpus {
     pub pages: Vec<Page>,
     pub warnings: Vec<String>,
     pub excluded: usize,
+    /// Pages and folders passed over because Git ignores them.
+    pub ignored: usize,
     pub bytes: usize,
     pub candidates: usize,
     pub fingerprint: String,
@@ -278,31 +294,39 @@ fn destination(raw: &str) -> Option<(PathBuf, Option<String>)> {
     Some((path, anchor))
 }
 
+/// A file name for a warning: the end of a long one, which tells most.
+pub fn short_name(name: &str) -> String {
+    let length = name.chars().count();
+    if length <= NAME_CHARS {
+        return name.into();
+    }
+    let end: String = name.chars().skip(length - NAME_CHARS).collect();
+    format!("…{end}")
+}
+
+/// The first few items of a list for a warning, and how many more there are.
+pub fn first_few(items: &[String]) -> String {
+    let mut text = items[..items.len().min(NAMED_IN_WARNINGS)].join("; ");
+    if items.len() > NAMED_IN_WARNINGS {
+        text += &format!("; and {} more", items.len() - NAMED_IN_WARNINGS);
+    }
+    text
+}
+
 /// Files and folders left out of the search, with reasons.
+#[derive(Default)]
 struct Exclusions(Vec<String>);
 
 impl Exclusions {
-    fn add(&mut self, what: impl std::fmt::Display, reason: impl std::fmt::Display) {
-        self.0.push(format!("{what}: {reason}"));
+    fn add(&mut self, name: &str, reason: impl std::fmt::Display) {
+        self.0.push(format!("{}: {reason}", short_name(name)));
     }
     fn warning(&self) -> Option<String> {
-        let named: Vec<String> = self
-            .0
-            .iter()
-            .take(NAMED_EXCLUSIONS)
-            .map(|e| e.chars().take(NAMED_EXCLUSION_CHARS).collect())
-            .collect();
-        let more = self.0.len() - named.len();
-        (!named.is_empty()).then(|| {
+        (!self.0.is_empty()).then(|| {
             format!(
-                "{} files or folders not searched: {}{}",
+                "{} files or folders not searched: {}",
                 self.0.len(),
-                named.join("; "),
-                if more > 0 {
-                    format!("; and {more} more")
-                } else {
-                    String::new()
-                }
+                first_few(&self.0)
             )
         })
     }
@@ -377,18 +401,31 @@ fn read_hints(name: &str, text: &str, hints: &mut Hints, corpus: &mut Corpus) {
     }
 }
 
-pub fn load(root: &Path) -> Result<Corpus, String> {
+/// Reads the wiki. `ignored` lists files and folders below the root that are not
+/// pages unless index.md or toc.md links to them.
+pub fn load(root: &Path, ignored: &BTreeSet<PathBuf>) -> Result<Corpus, String> {
     let reader = Reader::new(root)?;
     let mut corpus = Corpus {
         pages: vec![],
         warnings: vec![],
         excluded: 0,
+        ignored: 0,
         bytes: 0,
         candidates: 0,
         fingerprint: String::new(),
     };
-    let mut discovery = reader.discover()?;
-    let mut exclusions = Exclusions(std::mem::take(&mut discovery.unlisted));
+    let mut discovery = reader.discover(ignored)?;
+    corpus.ignored = discovery.ignored;
+    let mut exclusions = Exclusions::default();
+    for (place, reason) in &discovery.unlisted {
+        exclusions.add(place, reason);
+    }
+    if discovery.files.is_empty() {
+        let reasons = exclusions
+            .warning()
+            .map_or(String::new(), |w| format!("; {w}"));
+        return Err(format!("wiki folder has no .md files{reasons}"));
+    }
     let mut hints = Hints::new();
     let mut fingerprints = String::new();
     for name in NAVIGATION {
@@ -398,7 +435,6 @@ pub fn load(root: &Path) -> Result<Corpus, String> {
         }
         match reader.read(Path::new(name), NAVIGATION_FILE_LIMIT) {
             Ok(text) => {
-                corpus.bytes += text.len();
                 fingerprints.push_str(&digest(text.as_bytes()));
                 read_hints(name, &text, &mut hints, &mut corpus);
             }
@@ -430,7 +466,7 @@ pub fn load(root: &Path) -> Result<Corpus, String> {
             exclusions.add(&name, format!("over the {PAGE_LIMIT}-page limit"));
             continue;
         }
-        let remaining = CORPUS_LIMIT.saturating_sub(corpus.bytes);
+        let remaining = CORPUS_LIMIT.saturating_sub(reader.bytes_read.get());
         if size > remaining as u64 {
             exclusions.add(&name, format!("over the {CORPUS_LIMIT}-byte total limit"));
             continue;
@@ -442,7 +478,6 @@ pub fn load(root: &Path) -> Result<Corpus, String> {
                 continue;
             }
         };
-        corpus.bytes += text.len();
         corpus.pages.push(Page {
             path: name,
             digest: digest(text.as_bytes()),
@@ -456,6 +491,7 @@ pub fn load(root: &Path) -> Result<Corpus, String> {
         fingerprints.push_str(&page.path);
         fingerprints.push_str(&page.digest);
     }
+    corpus.bytes = reader.bytes_read.get();
     corpus.excluded += exclusions.0.len();
     corpus.warnings.extend(exclusions.warning());
     corpus.fingerprint = digest(fingerprints.as_bytes());

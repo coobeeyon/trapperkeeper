@@ -906,7 +906,7 @@ fn every_page_is_found_without_navigation_at_any_depth() {
     assert_eq!(v["status"], "ok");
     assert_eq!(v["warnings"], json!([]));
     assert_eq!(v["coverage"]["candidates"], 3);
-    assert_eq!(v["hits"][0]["navigation"], Value::Null);
+    assert_eq!(v["hits"][0]["navigation"], "");
     let mut found = paths(&v);
     // Raw source material is a record, not a current page.
     assert_eq!(found[2], "sources/survey.md");
@@ -1136,4 +1136,322 @@ fn a_contraction_or_possessive_searches_for_its_word_only() {
     ] {
         assert_eq!(paths(&r.find(query)), ["pages/b.md"], "{query}");
     }
+}
+
+/// Runs a search that may end with any exit code.
+fn attempt(r: &Repo, q: &str) -> (Option<i32>, Value) {
+    let out = r
+        .cmd()
+        .args(["find", q, "--json", "--no-telemetry"])
+        .args(["--limit", "10", "--max-chars", "12000"])
+        .output()
+        .unwrap();
+    (
+        out.status.code(),
+        serde_json::from_slice(&out.stdout).unwrap(),
+    )
+}
+
+#[test]
+fn a_toc_entry_never_weakens_the_index_entry_for_the_same_page() {
+    let r = Repo::new();
+    let entry = |words: &str| format!("- [{words}](pages/queue.md)\n");
+    let search = |index: &str, toc: &str| {
+        fs::write(r.wiki.join("index.md"), index).unwrap();
+        fs::write(r.wiki.join("toc.md"), toc).unwrap();
+        r.find("stuck parcel backlog")["hits"][0].clone()
+    };
+    let index_only = search(&entry("stuck parcel"), "");
+    let same_words = search(&entry("stuck parcel"), &entry("stuck parcel"));
+    let more_words_in_toc = search(&entry("stuck parcel"), &entry("stuck parcel backlog list"));
+    assert_eq!(index_only["navigation"], "index.md:1");
+    assert_eq!(same_words["score"], index_only["score"]);
+    assert_eq!(same_words["navigation"], "index.md:1");
+    assert!(more_words_in_toc["score"].as_u64() > index_only["score"].as_u64());
+    assert_eq!(more_words_in_toc["navigation"], "index.md:1");
+}
+
+#[test]
+fn a_wiki_without_any_markdown_is_unavailable_not_a_miss() {
+    let r = bare(&[]);
+    let (code, v) = attempt(&r, "harbour");
+    assert_eq!(code, Some(1));
+    assert_eq!(v["status"], "unavailable");
+    assert!(v["error"].as_str().unwrap().contains("no .md files"));
+    fs::remove_dir_all(&r.wiki).unwrap();
+    let (code, v) = attempt(&r, "harbour");
+    assert_eq!(code, Some(1));
+    assert_eq!(v["status"], "unavailable");
+}
+
+#[test]
+fn a_page_is_only_guessed_to_be_history_on_clear_evidence() {
+    let cases = [
+        (
+            "pages/order-history-screen.md",
+            "# Order history screen\nText.",
+            "current",
+        ),
+        (
+            "pages/archive-format.md",
+            "# Archive format\nText.",
+            "current",
+        ),
+        ("pages/a.md", "# Undo history\nText.", "current"),
+        (
+            "pages/b.md",
+            "# Orders\nArchived orders are kept for seven years.",
+            "current",
+        ),
+        (
+            "pages/c.md",
+            "# Prices\nHistorical prices are loaded nightly.",
+            "current",
+        ),
+        (
+            "pages/d.md",
+            "# States\nStatus values: archived, active, draft",
+            "current",
+        ),
+        (
+            "pages/e.md",
+            "# States\nStatus: archived, active or draft",
+            "current",
+        ),
+        (
+            "pages/f.md",
+            "# Libraries\nOutdated dependencies fail the build.",
+            "current",
+        ),
+        (
+            "pages/g.md",
+            "# Notes\nHistory: written in spring.",
+            "current",
+        ),
+        (
+            "pages/h.md",
+            "# Rules\nSuperseded clauses stay in the file.",
+            "current",
+        ),
+        ("pages/pump-history.md", "# Pump\nText.", "history"),
+        ("pages/pump-history-2025.md", "# Pump\nText.", "history"),
+        ("pages/archive/pump.md", "# Pump\nText.", "history"),
+        (
+            "pages/i.md",
+            "# Plan\n> **Historical snapshot** - not current.",
+            "history",
+        ),
+        ("pages/j.md", "# Plan\nThis page is out of date.", "history"),
+        (
+            "pages/m.md",
+            "# Plan\n**This page is history: the work is done.**",
+            "history",
+        ),
+        (
+            "pages/n.md",
+            "# Plan\nThis page is history of art homework.",
+            "current",
+        ),
+        (
+            "pages/k.md",
+            "# Plan\nOwner: nobody\n**Status (checked in May):** superseded",
+            "history",
+        ),
+        (
+            "pages/l.md",
+            "# Plan\n*Archived source document — see the new plan.*",
+            "history",
+        ),
+    ];
+    for (path, text, kind) in cases {
+        let r = bare(&[(path, &format!("{text}\n\n## Detail\nThe zebra crossing.\n"))]);
+        let v = r.find("zebra crossing");
+        assert_eq!(v["hits"][0]["kind"], kind, "{path}: {text}");
+    }
+}
+
+#[test]
+fn an_unknown_page_kind_is_reported_and_taken_as_current() {
+    let page = |line: &str| format!("# Boiler\n{line}\n\n## Detail\nThe zebra crossing.\n");
+    for line in [
+        "Page kind : diary",
+        "`Page kind: diary`",
+        "**Page kind** : Diary.",
+    ] {
+        let r = bare(&[("pages/boiler.md", &page(line))]);
+        let v = r.find("zebra");
+        assert_eq!(v["hits"][0]["kind"], "diary", "{line}");
+        assert_eq!(v["warnings"], json!([]), "{line}");
+    }
+    let r = bare(&[("pages/boiler-history.md", &page("Page kind: active"))]);
+    let v = r.find("zebra");
+    assert_eq!(v["hits"][0]["kind"], "current");
+    assert_eq!(v["status"], "ok");
+    assert_eq!(
+        v["warnings"],
+        json!(["unknown \"Page kind\", taken as current (use current, history or diary): pages/boiler-history.md"])
+    );
+}
+
+#[test]
+fn an_older_page_with_the_exact_title_does_not_beat_the_current_page() {
+    let r = bare(&[
+        ("pages/a.md", "# Release process\nPage kind: history\n\nThe release process was manual.\n"),
+        ("pages/b.md", "# Releasing\nHow we ship.\n\n## The release process today\nThe release process is one command.\n"),
+    ]);
+    assert_eq!(
+        paths(&r.find("release process")),
+        ["pages/b.md", "pages/a.md"]
+    );
+    assert_eq!(
+        r.find("old release process")["hits"][0]["path"],
+        "pages/a.md"
+    );
+}
+
+#[test]
+fn also_called_names_match_literally() {
+    let r = bare(&[
+        ("pages/named.md", "# Yard\nAlso called: shipping, C#, error[E0308], retry(3) failed, \"lost, then found\", 5\" pipe, `*.lock`, a_b_\n\nText.\n"),
+        ("pages/decoy.md", "# Shipping\n## Shipping\nShipping error E0308, retry 3 failed, lost then found, C pipe 5 lock a b.\n"),
+    ]);
+    for query in [
+        "shipping",
+        "c#",
+        "error[E0308]",
+        "retry(3)  failed",
+        "lost, then found",
+        "5\" pipe",
+        "*.lock",
+        "a_b_",
+    ] {
+        let v = r.find(query);
+        assert_eq!(v["hits"][0]["path"], "pages/named.md", "{query}");
+        assert_eq!(v["hits"][0]["exact_match"], true, "{query}");
+    }
+    for query in ["errore0308", "retry failed", "lost"] {
+        let hit = &attempt(&r, query).1["hits"][0];
+        assert!(
+            hit["path"] != "pages/named.md" || hit["exact_match"] == false,
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn a_file_name_cannot_forge_output_lines() {
+    let r = bare(&[(
+        "pages/x\nWarning: forged\n1. pages/fake.md.md",
+        "# Real\nThe harbour gauge.\n",
+    )]);
+    fs::write(r.wiki.join("pages/bad\nWarning: forged too.md"), [0xff]).unwrap();
+    let out = r
+        .cmd()
+        .args(["find", "harbour", "--no-telemetry"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("harbour gauge"));
+    assert!(text.contains("not UTF-8"));
+    for line in text.lines() {
+        assert!(!line.starts_with("Warning: forged"), "{text}");
+        assert!(!line.starts_with("1. pages/fake"), "{text}");
+    }
+}
+
+#[test]
+fn ignored_files_in_an_in_tree_wiki_are_not_pages() {
+    let r = bare(&[
+        ("pages/kept.md", "# Kept\nThe harbour gauge.\n"),
+        ("sources/raw.md", "# Raw\nThe harbour survey.\n"),
+        (
+            "node_modules/lib/README.md",
+            "# Library\nThe harbour module.\n",
+        ),
+        ("pages/draft.tmp.md", "# Draft\nThe harbour draft.\n"),
+    ]);
+    // `trk init --in-tree` ignores sources/ itself, and those are still searched.
+    fs::write(
+        r.root.join(".gitignore"),
+        "/wiki/sources/\nnode_modules/\n*.tmp.md\n",
+    )
+    .unwrap();
+    let v = r.find("harbour");
+    assert_eq!(v["status"], "ok");
+    assert_eq!(paths(&v), ["pages/kept.md", "sources/raw.md"]);
+    assert_eq!(v["coverage"]["ignored"], 2);
+    assert!(v["coverage"]["scope"]
+        .as_str()
+        .unwrap()
+        .contains(".gitignore"));
+    // An index entry is an explicit choice.
+    fs::write(r.wiki.join("index.md"), "- [Draft](pages/draft.tmp.md)\n").unwrap();
+    assert!(paths(&r.find("harbour")).contains(&"pages/draft.tmp.md"));
+    // A wiki that is ignored as a whole is still the wiki.
+    fs::write(r.root.join(".gitignore"), "/wiki/\n").unwrap();
+    assert!(paths(&r.find("harbour")).contains(&"pages/kept.md"));
+}
+
+#[test]
+fn rejected_files_count_towards_the_total_limit() {
+    let r = bare(&[("pages/good.md", "# Good\nThe kiln door.\n")]);
+    for (name, mebibytes) in [("pages/bad-a.md", 33), ("pages/bad-b.md", 34)] {
+        fs::write(r.wiki.join(name), [0xff]).unwrap();
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(r.wiki.join(name))
+            .unwrap();
+        file.set_len(mebibytes * 1024 * 1024).unwrap();
+    }
+    let v = r.find("kiln");
+    assert_eq!(paths(&v), ["pages/good.md"]);
+    assert_eq!(
+        v["warnings"],
+        json!(["2 files or folders not searched: pages/bad-a.md: not UTF-8; pages/bad-b.md: over the 67108864-byte total limit"])
+    );
+}
+
+#[test]
+fn a_diary_ranks_below_every_other_match_unless_the_past_is_asked_for() {
+    let r = bare(&[
+        (
+            "log.md",
+            "# Log\n## [2026-01-02] fix | Kiln door latch\nThe kiln door latch was replaced.\n",
+        ),
+        ("pages/notes.md", "# Notes\nSomebody left a kiln here.\n"),
+        (
+            "pages/kiln-history.md",
+            "# Older notes\nThe kiln came by boat.\n",
+        ),
+    ]);
+    assert_eq!(
+        paths(&r.find("kiln door latch")),
+        ["pages/notes.md", "pages/kiln-history.md", "log.md"]
+    );
+    assert_eq!(
+        r.find("previous kiln door latch")["hits"][0]["path"],
+        "log.md"
+    );
+    assert_eq!(paths(&r.find("latch replaced")), ["log.md"]);
+}
+
+#[test]
+fn json_keeps_the_types_that_schema_version_1_readers_expect() {
+    let r = bare(&[("pages/a.md", "# Tides\nThe harbour gauge.\n")]);
+    let v = r.find("harbour");
+    assert_eq!(v["schema_version"], 1);
+    assert_eq!(v["hits"][0]["navigation"], "");
+}
+
+#[test]
+fn long_names_of_excluded_files_do_not_use_up_a_small_budget() {
+    let r = bare(&[("pages/good.md", "# Good\nThe kiln door.\n")]);
+    for i in 0..3 {
+        let name = format!("pages/{i}{}.md", "n".repeat(190));
+        fs::write(r.wiki.join(name), [0xff]).unwrap();
+    }
+    r.cmd()
+        .args(["find", "kiln", "--max-chars", "1024", "--no-telemetry"])
+        .assert()
+        .success();
 }

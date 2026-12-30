@@ -18,15 +18,31 @@ const OPENING_FIELD: usize = 2;
 /// terms count proportionally less, so a sentence-long log entry cannot win on
 /// words it merely mentions.
 const HEADING_TERMS: usize = 12;
+/// Share of its score, in percent, that history keeps unless the search asks
+/// about the past.
+const HISTORY_PERCENT: usize = 60;
 /// Extra weight for neighbouring query words that are neighbours here too.
 const PHRASE_HEADING: usize = 4;
 const PHRASE_BODY: usize = 2;
 
-pub fn normalize(s: &str) -> String {
+/// Lowercases text that is about to be searched. Every look at page text goes
+/// through here, so that tests can count how much text a search handles.
+fn lower(s: &str) -> String {
+    #[cfg(test)]
+    tests::HANDLED.with(|n| n.set(n.get() + s.len()));
     s.to_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+}
+
+/// Passes characters on, counted in tests like the text in `lower`.
+fn looked_at<T>(chars: impl Iterator<Item = T>) -> impl Iterator<Item = T> {
+    chars.inspect(|_| {
+        #[cfg(test)]
+        tests::HANDLED.with(|n| n.set(n.get() + 1));
+    })
+}
+
+pub fn normalize(s: &str) -> String {
+    lower(s).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Words too common to search for.
@@ -90,7 +106,7 @@ fn each_term<'a>(lowercase: &'a str, mut f: impl FnMut(&'a str)) {
 
 pub fn terms(s: &str) -> BTreeSet<String> {
     let mut result = BTreeSet::new();
-    each_term(&s.to_lowercase(), |t| {
+    each_term(&lower(s), |t| {
         if !STOP_WORDS.contains(&t) && !result.contains(t) {
             result.insert(t.to_string());
         }
@@ -108,7 +124,7 @@ impl Wanted {
     /// The wanted terms in a text. Much cheaper than collecting all its terms.
     fn found_in(&self, text: &str) -> BTreeSet<String> {
         let mut found = BTreeSet::new();
-        each_term(&text.to_lowercase(), |t| {
+        each_term(&lower(text), |t| {
             if self.terms.contains(t) && !found.contains(t) {
                 found.insert(t.to_string());
             }
@@ -117,7 +133,7 @@ impl Wanted {
     }
     fn occurs_in(&self, text: &str) -> bool {
         let mut occurs = false;
-        each_term(&text.to_lowercase(), |t| {
+        each_term(&lower(text), |t| {
             occurs = occurs || self.terms.contains(t);
         });
         occurs
@@ -133,8 +149,8 @@ pub struct Hit {
     pub line_end: usize,
     pub anchor: Option<String>,
     pub digest: String,
-    /// The index.md or toc.md entry that helped, if any.
-    pub navigation: Option<String>,
+    /// The index.md or toc.md entry for the page, empty if there is none.
+    pub navigation: String,
     pub kind: Kind,
     pub excerpt: String,
     pub context: String,
@@ -148,9 +164,22 @@ pub struct Hit {
     preference: usize,
     #[serde(skip)]
     anchored: bool,
-    /// The query is a name of this page, or of a section of a current page.
     #[serde(skip)]
-    named: bool,
+    named: Named,
+    /// A diary, in a search that does not ask about the past.
+    #[serde(skip)]
+    last: bool,
+}
+
+/// Whether the whole query is a name of the page, from weakest to strongest.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Named {
+    No,
+    /// An older page that somebody gave this very name, in "Also called:" or
+    /// index.md. Its title alone does not count.
+    Older,
+    /// A current page or one of its sections, or the path of any page.
+    Yes,
 }
 
 fn plain(s: &str) -> String {
@@ -179,9 +208,14 @@ fn alias_exact(query: &str, text: &str) -> bool {
         .map_or(text, |(aliases, _)| aliases);
     aliases.split(" / ").any(|alias| exact(query, alias))
 }
+/// Whether the query is one of the names, character for character except for
+/// case, spacing and quote marks around the query.
+fn is_one_of(query: &str, names: &[String]) -> bool {
+    let unquoted = query.trim_matches(['"', '“', '”']);
+    names.iter().any(|name| name == query || name == unquoted)
+}
 fn anchor(heading: &str) -> String {
-    heading
-        .to_lowercase()
+    lower(heading)
         .chars()
         .filter(|c| c.is_alphanumeric() || c.is_whitespace() || *c == '-' || *c == '_')
         .map(|c| if c.is_whitespace() { '-' } else { c })
@@ -193,7 +227,7 @@ fn clip(s: &str, n: usize) -> String {
 
 /// The words of a text in order, stop words included.
 fn words(s: &str) -> Vec<String> {
-    tokens(&s.to_lowercase())
+    tokens(&lower(s))
         .flat_map(|t| t.split(|c: char| !c.is_alphanumeric()))
         .filter(|w| !w.is_empty())
         .map(str::to_string)
@@ -351,7 +385,8 @@ fn passage(lines: &[&str], wanted: &Wanted) -> Passage {
     })
 }
 
-pub fn rank(corpus: &Corpus, query: &str) -> Vec<Hit> {
+/// The matching pages, best first, and warnings about the pages themselves.
+pub fn rank(corpus: &Corpus, query: &str) -> (Vec<Hit>, Vec<String>) {
     let query = normalize(query);
     let mut wanted = Wanted {
         terms: terms(&query),
@@ -382,16 +417,39 @@ pub fn rank(corpus: &Corpus, query: &str) -> Vec<Hit> {
         .collect();
     let phrases = Phrases::new(&query, &wanted);
     let past = profile::asks_about_the_past(&wanted.terms);
+    let profiles: Vec<_> = corpus
+        .pages
+        .iter()
+        .map(|p| Profile::new(&p.path, &p.text, p.raw))
+        .collect();
+    let unknown: Vec<_> = corpus
+        .pages
+        .iter()
+        .zip(&profiles)
+        .filter(|(_, profile)| profile.unknown_kind)
+        .map(|(page, _)| corpus::short_name(&page.path))
+        .collect();
+    let mut warnings = vec![];
+    if !unknown.is_empty() {
+        warnings.push(format!(
+            "unknown \"Page kind\", taken as current (use current, history or diary): {}",
+            corpus::first_few(&unknown)
+        ));
+    }
     let mut hits: Vec<_> = corpus
         .pages
         .iter()
         .zip(&page_terms)
-        .filter(|(_, found)| !found.is_empty())
-        .filter_map(|(page, _)| rank_page(page, &query, &wanted, &phrases, past))
+        .zip(&profiles)
+        .filter(|((_, found), _)| !found.is_empty())
+        .filter_map(|((page, _), profile)| {
+            rank_page(page, profile, &query, &wanted, &phrases, past)
+        })
         .collect();
     hits.sort_by(|a, b| {
         b.named
             .cmp(&a.named)
+            .then(a.last.cmp(&b.last))
             .then((!b.passage_terms.is_empty()).cmp(&!a.passage_terms.is_empty()))
             .then(b.score.cmp(&a.score))
             .then(b.matched_terms.len().cmp(&a.matched_terms.len()))
@@ -399,11 +457,36 @@ pub fn rank(corpus: &Corpus, query: &str) -> Vec<Hit> {
             .then(a.path.cmp(&b.path))
             .then(a.line_start.cmp(&b.line_start))
     });
-    hits
+    (hits, warnings)
+}
+
+/// Lines near the top of a page that date it or tell its status.
+fn context(lines: &[&str]) -> String {
+    const KEYS: [&str; 7] = [
+        "status",
+        "verified",
+        "supersed",
+        "historical",
+        "updated",
+        "current",
+        "date",
+    ];
+    let context: Vec<_> = lines
+        .iter()
+        .take(20)
+        .enumerate()
+        .filter(|(i, line)| {
+            let line = lower(line);
+            *i == 0 || KEYS.iter().any(|key| line.contains(key))
+        })
+        .map(|(i, line)| format!("L{}: {}", i + 1, clip(line, 400)))
+        .collect();
+    clip(&context.join("\n"), 400)
 }
 
 fn rank_page(
     page: &Page,
+    profile: &Profile,
     query: &str,
     wanted: &Wanted,
     phrases: &Phrases,
@@ -417,7 +500,9 @@ fn rank_page(
         alias_terms,
         opening_terms,
         kind,
-    } = &Profile::new(&page.path, &page.text, page.raw);
+        ..
+    } = profile;
+    let context = context(&lines);
     let mut starts = vec![0];
     for (i, line) in lines.iter().enumerate().skip(1) {
         if line.starts_with('#') && line.trim_start_matches('#').starts_with(' ') {
@@ -425,24 +510,27 @@ fn rank_page(
         }
     }
     starts.push(lines.len());
-    let nav = page.nav.iter().max_by_key(|n| {
-        (
-            alias_exact(query, &n.text),
-            wanted.found_in(&n.text).len(),
-            usize::MAX - n.preference,
-        )
-    });
-    let nav_terms = &nav.map(|n| wanted.found_in(&n.text)).unwrap_or_default();
-    let nav_field = if nav.is_some_and(|n| n.file == "index.md") {
-        NAME_FIELD
-    } else {
-        1
+    // The best entry of each file counts by itself, so that an entry in toc.md
+    // never takes away what index.md says about the page.
+    let best_entry = |file: &str| {
+        page.nav
+            .iter()
+            .filter(|n| n.file == file)
+            .map(|n| (n, alias_exact(query, &n.text), wanted.found_in(&n.text)))
+            .max_by_key(|(n, exact, found)| (*exact, found.len(), usize::MAX - n.preference))
     };
-    let nav_exact = nav.is_some_and(|n| alias_exact(query, &n.text));
-    let page_exact = nav_exact
-        || aliases.iter().any(|alias| exact(query, alias))
-        || exact(query, title)
-        || exact(query, &page.path);
+    let entries = [best_entry("index.md"), best_entry("toc.md")];
+    let entry_terms = |i: usize| entries[i].as_ref().map(|(_, _, found)| found);
+    // The entry to report: one that is an exact match, or else that matches.
+    let reported = entries
+        .iter()
+        .flatten()
+        .min_by_key(|(_, exact, found)| (!exact, found.is_empty()));
+    let nav = reported.map(|(n, _, _)| *n);
+    let nav_exact = reported.is_some_and(|(_, exact, _)| *exact);
+    let given_name = nav_exact || is_one_of(query, aliases);
+    let path_exact = exact(query, &page.path);
+    let page_exact = given_name || path_exact || exact(query, title);
     let mut best: Option<Hit> = None;
     for section in starts.windows(2) {
         let (start, end) = (section[0], section[1]);
@@ -465,12 +553,13 @@ fn rank_page(
             // What the section and the page say they are about adds up: a page
             // about the subject beats a stray section that mentions it.
             let about_page = [
-                (nav_terms, nav_field),
-                (alias_terms, NAME_FIELD),
-                (opening_terms, OPENING_FIELD),
+                (entry_terms(0), NAME_FIELD),
+                (entry_terms(1), 1),
+                (Some(alias_terms), NAME_FIELD),
+                (Some(opening_terms), OPENING_FIELD),
             ]
             .iter()
-            .filter(|(terms, _)| terms.contains(term))
+            .filter(|(terms, _)| terms.is_some_and(|t| t.contains(term)))
             .map(|(_, field)| *field)
             .max()
             .unwrap_or(0);
@@ -487,30 +576,9 @@ fn rank_page(
         }
         score += PHRASE_HEADING * phrases.score(heading) * header_field / HEADING_FIELD
             + PHRASE_BODY * phrases.score(&snippet.text);
-        if !past {
-            score = score * kind.percent() / 100;
+        if *kind == Kind::History && !past {
+            score = score * HISTORY_PERCENT / 100;
         }
-        let context = lines
-            .iter()
-            .take(20)
-            .enumerate()
-            .filter(|(i, l)| {
-                *i == 0
-                    || [
-                        "status",
-                        "verified",
-                        "supersed",
-                        "historical",
-                        "updated",
-                        "current",
-                        "date",
-                    ]
-                    .iter()
-                    .any(|key| l.to_lowercase().contains(key))
-            })
-            .map(|(i, l)| format!("L{}: {}", i + 1, l))
-            .collect::<Vec<_>>()
-            .join("\n");
         let exact_match = page_exact || exact(query, heading);
         let hit = Hit {
             anchored: nav_exact
@@ -522,16 +590,23 @@ fn rank_page(
             line_end: start + snippet.end + 1,
             anchor: nav.and_then(|n| n.anchor.clone()),
             digest: page.digest.clone(),
-            navigation: nav.map(|n| format!("{}:{}", n.file, n.line)),
+            navigation: nav.map_or(String::new(), |n| format!("{}:{}", n.file, n.line)),
             kind: *kind,
             excerpt_truncated: snippet.truncated,
             excerpt: snippet.text,
-            context: clip(&context, 400),
+            context: context.clone(),
             partial_match: matched.len() < wanted.terms.len(),
             matched_terms: matched,
             passage_terms: snippet.terms.into_iter().collect(),
             exact_match,
-            named: page_exact || (exact_match && (past || *kind == Kind::Current)),
+            named: if path_exact || (exact_match && (past || *kind == Kind::Current)) {
+                Named::Yes
+            } else if given_name {
+                Named::Older
+            } else {
+                Named::No
+            },
+            last: *kind == Kind::Diary && !past,
             score,
             preference: nav.map_or(usize::MAX, |n| n.preference),
         };
@@ -554,4 +629,72 @@ fn rank_page(
         }
     }
     best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Bytes of text lowercased for searching on this thread.
+        pub static HANDLED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn work_grows_with_the_text_not_with_lines_times_sections() {
+        let sections = "## Part\nvalve\n".repeat(500);
+        for (name, text) in [
+            (
+                "status",
+                format!("# Valve\nStatus: {}\n{sections}", "x".repeat(20_000)),
+            ),
+            ("title", format!("# {}\n{sections}", "valve ".repeat(4_000))),
+            (
+                "names",
+                format!(
+                    "# Valve\nAlso called: {}\n{sections}",
+                    "part x, ".repeat(3_000)
+                ),
+            ),
+            (
+                "quotes",
+                format!(
+                    "# Valve\nAlso called: {}\n{sections}",
+                    "\"part ".repeat(3_000)
+                ),
+            ),
+            (
+                "quoted",
+                format!(
+                    "# Valve\nAlso called: {}\n{sections}",
+                    "\"part\", \"".repeat(3_000)
+                ),
+            ),
+        ] {
+            let bytes = text.len();
+            let corpus = Corpus {
+                pages: vec![Page {
+                    path: "pages/valve.md".into(),
+                    text,
+                    digest: String::new(),
+                    nav: vec![],
+                    raw: false,
+                }],
+                warnings: vec![],
+                excluded: 0,
+                ignored: 0,
+                bytes,
+                candidates: 1,
+                fingerprint: String::new(),
+            };
+            HANDLED.with(|n| n.set(0));
+            assert_eq!(rank(&corpus, "valve part").0.len(), 1);
+            let handled = HANDLED.with(Cell::get);
+            assert!(
+                handled <= 20 * bytes,
+                "{name}: {handled} bytes handled for a {bytes}-byte page"
+            );
+        }
+    }
 }
