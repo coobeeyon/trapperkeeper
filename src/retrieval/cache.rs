@@ -5,54 +5,42 @@
 //! only ever used for a page whose bytes, read in this very search, have the
 //! SHA-256 digest it was saved under. File times and sizes play no part.
 //!
-//! One file per wiki lives in the Git directory of the wiki's worktree. Git does
-//! not track or list it there, and it goes away with the worktree. It is written again
-//! when the pages differ from those in it, and then holds the present ones only.
-//!
-//! The file is a SHA-256 checksum, over `format()` and all that follows, and then
-//! blocks: the page digest in hexadecimal, the kind of data, its length, the data.
-//! Data of another kind for the same pages, such as a vector for each passage, can
-//! become blocks of its own.
-use super::{corpus::Page, index::Index};
-use rustix::fs::{
-    flock, mkdirat, open, openat, renameat, unlinkat, AtFlags, FlockOperation, Mode, OFlags,
+//! The file is written again when the pages differ from those in it, and then
+//! holds the present ones only. It is a list of blocks: the page digest in
+//! hexadecimal, the kind of data, its length, the data. Vectors have a file of
+//! their own, because they take minutes to make: see `vectors`.
+use super::{
+    corpus::{digest, Page},
+    index::Index,
+    store::Store,
 };
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{Read, Write};
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-/// Increase this when `Index` changes, be it the layout or which terms a text has.
+/// Increase this when the layout of the blocks changes.
 pub const FORMAT: u32 = 1;
-const FOLDER: &str = "trk-cache";
 const FILE: &str = "search";
-const NEW_FILE: &str = "search.new";
-/// A larger file is neither written nor read. Indexes take about 70% of the space
-/// of the pages, of which a search reads at most 64 MiB.
-const FILE_LIMIT: usize = 128 * 1024 * 1024;
-
-const CHECKSUM: usize = 32;
 const PAGE_DIGEST: usize = 64;
 /// Kind of data in a block: the page's `Index`.
 const WORDS: u32 = 1;
+/// The code that decides which terms a text has and how an `Index` holds them.
+/// An index made by any other version of it is not used.
+const CODE: [&[u8]; 2] = [include_bytes!("words.rs"), include_bytes!("index.rs")];
 
 /// Everything that decides what an index holds, besides the page. Newer Unicode
 /// tables may split or lowercase a text differently.
-fn format() -> String {
-    format!("trk {FORMAT} {:?}\n", char::UNICODE_VERSION)
-}
-
-fn checksum(blocks: &[u8]) -> [u8; CHECKSUM] {
-    let hash = Sha256::new().chain_update(format());
-    hash.chain_update(blocks).finalize().into()
+fn format(code: [&[u8]; 2]) -> String {
+    let [words, index] = code.map(digest);
+    format!("trk {FORMAT} {words} {index} {:?}\n", char::UNICODE_VERSION)
 }
 
 /// The index of each page, saved or new. Saves them if they are not what the
 /// cache holds. Nothing that goes wrong with the cache is an error.
 pub fn indexes(git_dir: Option<&Path>, pages: &[Page]) -> Vec<Index> {
-    let file = git_dir.and_then(read).unwrap_or_default();
+    let format = format(CODE);
+    let store = git_dir.and_then(|dir| Store::open(dir, false));
+    let file = store.and_then(|store| store.read(FILE, &format));
+    let file = file.unwrap_or_default();
     let mut saved = blocks(&file).unwrap_or_default();
     let mut changed = false;
     let indexes: Vec<_> = pages
@@ -71,48 +59,9 @@ pub fn indexes(git_dir: Option<&Path>, pages: &[Page]) -> Vec<Index> {
     // Text of a deleted page must not stay behind either.
     changed |= !saved.is_empty();
     if let (true, Some(git_dir)) = (changed, git_dir) {
-        write(git_dir, pages, &indexes);
+        write(git_dir, &format, pages, &indexes);
     }
     indexes
-}
-
-/// Opens the cache folder if nobody else can have put anything there.
-fn folder(git_dir: &Path, create: bool) -> Option<File> {
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    let parent = open(git_dir, flags, Mode::empty()).ok()?;
-    if create {
-        // Fails if it is there already, which is fine.
-        let _ = mkdirat(&parent, FOLDER, Mode::RWXU);
-    }
-    let folder = openat(&parent, FOLDER, flags | OFlags::NOFOLLOW, Mode::empty()).ok()?;
-    private(folder.into())
-}
-
-fn private(file: File) -> Option<File> {
-    let meta = file.metadata().ok()?;
-    let mine = meta.uid() == rustix::process::geteuid().as_raw();
-    (mine && meta.mode() & 0o077 == 0).then_some(file)
-}
-
-/// The blocks of the cache file, if it is intact and of this format.
-fn read(git_dir: &Path) -> Option<Vec<u8>> {
-    let file = openat(
-        folder(git_dir, false)?,
-        FILE,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .ok()?;
-    let mut file = private(file.into())?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.nlink() != 1 || meta.len() > FILE_LIMIT as u64 {
-        return None;
-    }
-    let mut expected = [0; CHECKSUM];
-    file.read_exact(&mut expected).ok()?;
-    let mut blocks = Vec::with_capacity(meta.len() as usize);
-    file.take(FILE_LIMIT as u64).read_to_end(&mut blocks).ok()?;
-    (checksum(&blocks) == expected).then_some(blocks)
 }
 
 /// The indexes in the file by page digest.
@@ -131,9 +80,8 @@ fn blocks(mut file: &[u8]) -> Option<HashMap<&[u8], &[u8]>> {
     Some(found)
 }
 
-/// Replaces the cache file as a whole, so that a reader sees the old one or the
-/// new one. Does nothing if another search is writing.
-fn write(git_dir: &Path, pages: &[Page], indexes: &[Index]) -> Option<()> {
+/// Saves the indexes. Does nothing if another search is writing.
+fn write(git_dir: &Path, format: &str, pages: &[Page], indexes: &[Index]) -> Option<()> {
     let mut blocks = vec![];
     let mut written = HashSet::new();
     for (page, index) in pages.iter().zip(indexes) {
@@ -144,38 +92,15 @@ fn write(git_dir: &Path, pages: &[Page], indexes: &[Index]) -> Option<()> {
             blocks.extend(u32::try_from(data.len()).ok()?.to_le_bytes());
             blocks.extend(data);
         }
-        if CHECKSUM + blocks.len() > FILE_LIMIT {
-            return None;
-        }
     }
-    let folder = folder(git_dir, true)?;
-    // The system drops the lock when the process ends, however it ends.
-    flock(&folder, FlockOperation::NonBlockingLockExclusive).ok()?;
-    // Left by a search that was stopped while writing.
-    let _ = unlinkat(&folder, NEW_FILE, AtFlags::empty());
-    let file = openat(
-        &folder,
-        NEW_FILE,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::RUSR | Mode::WUSR,
-    )
-    .ok()?;
-    let mut file = File::from(file);
-    // Not synced to disk: the checksum exposes what a power cut leaves behind.
-    let saved = file
-        .write_all(&checksum(&blocks))
-        .and_then(|()| file.write_all(&blocks))
-        .is_ok()
-        && renameat(&folder, NEW_FILE, &folder, FILE).is_ok();
-    if !saved {
-        let _ = unlinkat(&folder, NEW_FILE, AtFlags::empty());
-    }
-    Some(())
+    let store = Store::open(git_dir, true)?;
+    store.lock()?;
+    store.write(FILE, format, &blocks)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{corpus::digest, tests::HANDLED};
+    use super::super::{store::FOLDER, tests::HANDLED};
     use super::*;
 
     fn page(text: &str) -> Page {
@@ -217,6 +142,46 @@ mod tests {
         // A removed page goes too, though nothing had to be indexed.
         assert_eq!(work(dir.path(), &[page("alpha")]), 0);
         assert!(holds("alpha") && !holds("two") && !holds("charlie"));
+    }
+
+    /// If this fails because something moved to another file, add that file to
+    /// `CODE`. Otherwise searches would use indexes that no longer fit.
+    #[test]
+    fn an_index_made_by_other_code_is_not_used() {
+        let [words, index] = CODE;
+        for (code, parts) in [
+            (words, &["STOP_WORDS", "lower", "tokens", "each_term"][..]),
+            (index, &["new", "find", "decode"][..]),
+        ] {
+            let code = std::str::from_utf8(code).unwrap();
+            for part in parts {
+                let defined = [
+                    format!("fn {part}("),
+                    format!("fn {part}<"),
+                    format!("const {part}:"),
+                ];
+                assert!(defined.iter().any(|d| code.contains(d)), "{part}");
+            }
+        }
+        let edited = String::from_utf8(words.to_vec())
+            .unwrap()
+            .replace("\"should\", ", "");
+        assert_ne!(edited.as_bytes(), words);
+        assert_ne!(format([edited.as_bytes(), index]), format(CODE));
+
+        let dir = tempfile::tempdir().unwrap();
+        let pages = [page("alpha")];
+        assert!(work(dir.path(), &pages) > 0);
+        assert_eq!(work(dir.path(), &pages), 0);
+        let indexes = [Index::new("something else")];
+        write(
+            dir.path(),
+            &format([edited.as_bytes(), index]),
+            &pages,
+            &indexes,
+        )
+        .unwrap();
+        assert!(work(dir.path(), &pages) > 0);
     }
 
     #[test]

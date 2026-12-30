@@ -46,6 +46,7 @@ impl Repo {
         let mut c = Command::cargo_bin("trk").unwrap();
         c.current_dir(&self.root)
             .env_remove("TRK_TELEMETRY_DIR")
+            .env_remove("TRK_MODEL_DIR")
             .env_remove("TRK_ACTOR")
             .env_remove("TRK_EPISODE")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
