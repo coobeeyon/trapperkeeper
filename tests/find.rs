@@ -1544,3 +1544,262 @@ fn excluded_and_ignored_names_together_fit_a_small_budget() {
         .assert()
         .success();
 }
+
+impl Repo {
+    fn cache(&self) -> PathBuf {
+        self.root.join(".git/trk-cache")
+    }
+    /// Searches with and without saved data, in both output formats, and checks
+    /// that this makes no difference to the output or the exit code.
+    fn same_with_and_without_cache(&self, context: &str) {
+        for query in [
+            "shipping release",
+            "queue recovery",
+            "zebra crossing",
+            "harbour",
+        ] {
+            for format in [&[][..], &["--json"]] {
+                let run = |options: &[&str]| {
+                    let mut cmd = self.cmd();
+                    cmd.args(["find", query, "--no-telemetry", "--limit", "10"]);
+                    let out = cmd.args(format).args(options).output().unwrap();
+                    let text = String::from_utf8(out.stdout).unwrap();
+                    let id = match serde_json::from_str::<Value>(&text) {
+                        Ok(v) => v["search_id"].as_str().unwrap().to_string(),
+                        Err(_) => text.split(" | search ").nth(1).unwrap()[..24].to_string(),
+                    };
+                    let errors = String::from_utf8(out.stderr).unwrap();
+                    (out.status.code(), text.replace(&id, "ID"), errors)
+                };
+                let expected = run(&["--no-cache"]);
+                assert_eq!(expected.2, "", "{context}");
+                assert_eq!(run(&[]), expected, "{context}: {query}");
+                assert_eq!(run(&[]), expected, "{context}: {query} again");
+            }
+        }
+    }
+}
+
+#[test]
+fn saved_data_is_private_outside_git_status_and_optional() {
+    let r = Repo::new();
+    let status = |dir: &Path| {
+        let args = ["status", "--porcelain", "--ignored", "-uall"];
+        let out = Process::new("git").args(args).current_dir(dir).output();
+        String::from_utf8(out.unwrap().stdout).unwrap()
+    };
+    let before = status(&r.root);
+    r.cmd()
+        .args(["find", "shipping", "--no-cache", "--no-telemetry"])
+        .assert()
+        .success();
+    assert!(!r.cache().exists());
+    r.find("shipping");
+    assert_eq!(status(&r.root), before);
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&r.cache()), 0o700);
+    assert_eq!(mode(&r.cache().join("search")), 0o600);
+    assert_eq!(fs::read_dir(r.cache()).unwrap().count(), 1);
+    r.same_with_and_without_cache("new");
+    fs::remove_dir_all(r.cache()).unwrap();
+    r.same_with_and_without_cache("deleted");
+
+    // An orphan-branch wiki is a worktree with a Git directory of its own.
+    let git = |args: &[&str]| {
+        let identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        let mut cmd = Process::new("git");
+        cmd.args(identity).args(args).current_dir(&r.root);
+        assert!(cmd.output().unwrap().status.success(), "{args:?}");
+    };
+    git(&["commit", "-q", "--allow-empty", "-m", "start"]);
+    git(&["worktree", "add", "-q", "-b", "wiki", ".trapper_keeper"]);
+    fs::remove_file(r.root.join(".trapperkeeper.json")).unwrap();
+    let config = "{\"version\":1,\"mode\":\"orphan\"}";
+    fs::write(r.root.join(".trapperkeeper.json"), config).unwrap();
+    let wiki = r.root.join(".trapper_keeper");
+    fs::write(wiki.join("harbour.md"), "# Harbour\nTide tables.\n").unwrap();
+    let before = status(&wiki);
+    assert_eq!(r.find("harbour")["hits"][0]["path"], "harbour.md");
+    assert_eq!(status(&wiki), before);
+    let worktrees = fs::read_dir(r.root.join(".git/worktrees")).unwrap();
+    let git_dirs: Vec<_> = worktrees.map(|e| e.unwrap().path()).collect();
+    assert_eq!(git_dirs.len(), 1);
+    assert!(git_dirs[0].join("trk-cache/search").exists());
+}
+
+#[test]
+fn saved_data_follows_every_change_to_the_pages() {
+    let r = Repo::new();
+    r.same_with_and_without_cache("start");
+    // Same size and same time as before: only the content tells them apart.
+    let page = r.wiki.join("pages/queue.md");
+    let old = fs::read_to_string(&page).unwrap();
+    let modified = fs::metadata(&page).unwrap().modified().unwrap();
+    let new = old.replace("Messages survive", "Harbours survive");
+    assert_eq!(new.len(), old.len());
+    fs::write(&page, new).unwrap();
+    let file = fs::File::options().write(true).open(&page).unwrap();
+    file.set_modified(modified).unwrap();
+    let hit = &r.find("harbour")["hits"][0];
+    assert!(hit["excerpt"].as_str().unwrap().contains("Harbours"));
+    r.same_with_and_without_cache("edited");
+
+    let moved = r.wiki.join("pages/zebra-crossing.md");
+    fs::rename(&page, &moved).unwrap();
+    assert_eq!(paths(&r.find("harbour")), ["pages/zebra-crossing.md"]);
+    r.same_with_and_without_cache("renamed");
+    // Two pages with the same content, and one with Windows line ends.
+    fs::copy(&moved, &page).unwrap();
+    let text = "# Harbour\r\n\r\nzebra\r\r\n## Release\r\nshipping\r\n";
+    fs::write(r.wiki.join("windows.md"), text).unwrap();
+    r.same_with_and_without_cache("added");
+    fs::remove_file(&page).unwrap();
+    fs::remove_file(&moved).unwrap();
+    assert_eq!(paths(&r.find("harbour")), ["windows.md"]);
+    r.same_with_and_without_cache("deleted");
+}
+
+#[test]
+fn damaged_or_foreign_saved_data_is_not_used_or_followed() {
+    let r = Repo::new();
+    r.find("shipping");
+    let file = r.cache().join("search");
+    let good = fs::read(&file).unwrap();
+    let outside = r._tmp.path().join("outside");
+    fs::write(&outside, &good).unwrap();
+    let private = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    private(&outside, 0o600);
+
+    let mut damaged = vec![
+        vec![],
+        b"not a cache".to_vec(),
+        good[..good.len() / 2].into(),
+    ];
+    for i in [0, 40, good.len() - 1] {
+        let mut bytes = good.clone();
+        bytes[i] ^= 1;
+        damaged.push(bytes);
+    }
+    damaged.push([&good[..], b"more"].concat());
+    for bytes in damaged {
+        fs::write(&file, bytes).unwrap();
+        r.same_with_and_without_cache("damaged");
+        assert_eq!(fs::read(&file).unwrap(), good, "not repaired");
+    }
+    // Things in place of the file: replaced, never followed or waited for.
+    let plant: [(&str, &dyn Fn()); 4] = [
+        ("symlink", &|| symlink(&outside, &file).unwrap()),
+        ("hard link", &|| fs::hard_link(&outside, &file).unwrap()),
+        ("pipe", &|| {
+            let status = Process::new("mkfifo").arg(&file).status();
+            assert!(status.unwrap().success());
+        }),
+        ("readable by others", &|| {
+            fs::write(&file, &good).unwrap();
+            private(&file, 0o644);
+        }),
+    ];
+    for (name, plant) in plant {
+        fs::remove_file(&file).unwrap();
+        plant();
+        r.same_with_and_without_cache(name);
+        let meta = fs::symlink_metadata(&file).unwrap();
+        assert!(meta.is_file(), "{name}");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600, "{name}");
+        assert_eq!(fs::read(&outside).unwrap(), good, "{name}");
+    }
+    // Left behind by a search that was stopped while writing.
+    fs::remove_file(&file).unwrap();
+    fs::write(r.cache().join("search.new"), "half").unwrap();
+    r.same_with_and_without_cache("stopped");
+    assert_eq!(fs::read_dir(r.cache()).unwrap().count(), 1);
+}
+
+#[test]
+fn search_works_where_nothing_can_be_saved() {
+    let r = Repo::new();
+    let set = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set(&r.root.join(".git"), 0o500);
+    r.same_with_and_without_cache("read-only Git directory");
+    set(&r.root.join(".git"), 0o700);
+    r.find("shipping");
+    for mode in [0o500, 0o000, 0o755] {
+        fs::remove_file(r.cache().join("search")).ok();
+        set(&r.cache(), mode);
+        r.same_with_and_without_cache("folder permissions");
+        set(&r.cache(), 0o700);
+    }
+    // Nothing is written through a link or over something else.
+    let outside = r._tmp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    set(&outside, 0o700);
+    fs::remove_dir_all(r.cache()).unwrap();
+    symlink(&outside, r.cache()).unwrap();
+    r.same_with_and_without_cache("symlinked folder");
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    fs::remove_file(r.cache()).unwrap();
+    fs::write(r.cache(), "mine").unwrap();
+    r.same_with_and_without_cache("file in place of the folder");
+    assert_eq!(fs::read_to_string(r.cache()).unwrap(), "mine");
+    // Another search is writing, or was suspended while it did.
+    fs::remove_file(r.cache()).unwrap();
+    fs::create_dir(r.cache()).unwrap();
+    set(&r.cache(), 0o700);
+    let folder = fs::File::open(r.cache()).unwrap();
+    folder.lock().unwrap();
+    r.same_with_and_without_cache("locked");
+    assert_eq!(fs::read_dir(r.cache()).unwrap().count(), 0);
+}
+
+#[test]
+fn many_searches_at_once_see_current_pages_while_they_change() {
+    let r = Repo::new();
+    for i in 0..20 {
+        let text = format!("# Berth {i}\n{}", "harbour wall and tide\n".repeat(200));
+        fs::write(r.wiki.join(format!("pages/berth{i}.md")), text).unwrap();
+    }
+    let page = r.wiki.join("pages/tide.md");
+    let write = |version: usize| {
+        let new = r.root.join("new");
+        fs::write(
+            &new,
+            format!("# Lighthouse\nversion{version} of the lamp\n"),
+        )
+        .unwrap();
+        fs::rename(&new, &page).unwrap();
+    };
+    write(0);
+    let written = std::sync::atomic::AtomicUsize::new(0);
+    let order = std::sync::atomic::Ordering::SeqCst;
+    std::thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(|| {
+                for _ in 0..12 {
+                    let oldest = written.load(order);
+                    let v = r.find("lighthouse lamp");
+                    let newest = written.load(order) + 1;
+                    // A page replaced while it is being read is left out, and
+                    // the search says so.
+                    let Some(excerpt) = v["hits"][0]["excerpt"].as_str() else {
+                        assert_eq!(v["status"], "partial");
+                        continue;
+                    };
+                    let version = excerpt.split("version").nth(1).unwrap();
+                    let version: usize = version.split(' ').next().unwrap().parse().unwrap();
+                    assert!((oldest..=newest).contains(&version), "stale: {version}");
+                }
+            });
+        }
+        for version in 1..60 {
+            write(version);
+            written.store(version, order);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+    r.same_with_and_without_cache("afterwards");
+    assert_eq!(fs::read_dir(r.cache()).unwrap().count(), 1);
+}

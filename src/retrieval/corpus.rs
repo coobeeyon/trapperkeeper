@@ -246,7 +246,9 @@ pub struct Nav {
 
 pub struct Page {
     pub path: String,
+    /// The text with `\r\n` line ends turned into `\n`. See `retrieval::lines`.
     pub text: String,
+    /// SHA-256 of the file as it is.
     pub digest: String,
     /// Hints from index.md and toc.md. Often empty.
     pub nav: Vec<Nav>,
@@ -516,7 +518,11 @@ pub fn load(root: &Path, ignored: &BTreeSet<PathBuf>) -> Result<Corpus, String> 
         corpus.pages.push(Page {
             path: name,
             digest: digest(text.as_bytes()),
-            text,
+            text: if text.contains('\r') {
+                text.replace("\r\n", "\n")
+            } else {
+                text
+            },
             nav: hints.remove(&path).unwrap_or_default(),
             raw,
         });

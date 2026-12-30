@@ -126,7 +126,8 @@ Language: Rust. Binary: `trk`.
 - `trk setup codex` — wire hooks into `.codex/config.toml`, `.codex/hooks.json`,
   and `.codex/rules/default.rules`
 - `trk find` — search every `.md` file in the wiki; `toc.md` and `index.md`
-  add hints but are not required
+  add hints but are not required. Prepared data for unchanged pages is saved
+  in the Git directory; it can always be rebuilt and never changes the results
 - `trk prime` — output wiki context for coding-agent hook injection
 
 ### Integration

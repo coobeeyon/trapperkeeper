@@ -105,7 +105,9 @@ external URLs or Git history, or follow symlinks. Hidden files and folders are
 passed over, and so is anything an in-tree wiki's `.gitignore` files leave out,
 such as build output, except `sources/`, `index.md` and `toc.md`. A link in
 `index.md` or `toc.md` still brings such a page in. The output says how many files
-and folders Git ignores and names the first few. It works offline and does not use a model, embeddings, daemon or persistent index.
+and folders Git ignores and names the first few. It works offline and does not use a model, embeddings or a daemon.
+It saves where the words of each page are, so that the next search only goes through
+pages that changed; see [Saved search data](#saved-search-data).
 
 `index.md` and `toc.md` are optional. Where they exist, their entries are hints:
 the phrases on an `index.md` line count as names of the page it links to, and a
@@ -201,6 +203,28 @@ they are **not an atomic snapshot** of concurrently edited files. Changed files
 during a read and revision changes during a scan are reported; edits between
 individual file reads can still produce a mixed snapshot.
 
+### Saved search data
+
+`trk find` keeps one file, `trk-cache/search`, in the Git directory of the wiki's
+worktree (`git -C <wiki> rev-parse --absolute-git-dir`). Git neither tracks it nor
+shows it in `git status`, and it goes away with the worktree. It only makes searches
+faster: results are the same without it, and it can be deleted at any time.
+
+- **Never stale.** Each search still reads every page. Saved data is only used for a
+  page whose bytes have the SHA-256 digest it was saved under, so file times do not
+  matter. Text in the results always comes from the page itself.
+- **Private.** The file holds the words of the pages. Folder and file are owner-only
+  (0700 and 0600). They are not used if they belong to someone else, are open to
+  others, or are links.
+- **Bounded.** It holds the pages of the wiki as last searched and nothing older, in
+  about 70% of their size, and is not saved above 128 MiB.
+- **Safe to share.** Searches read it without waiting. One at a time replaces it as
+  a whole; another one that wants to does without. A checksum over the file and its
+  format exposes damage, and data from a version of `trk` with another format.
+
+Where it cannot be read or written, for instance in a read-only checkout, each search
+goes through all pages. `--no-cache` does the same on purpose and saves nothing.
+
 ## Private retrieval telemetry
 
 Telemetry is off by default. To opt in for a repository, choose a private,
@@ -281,7 +305,7 @@ trk init [--in-tree <PATH>] [--adopt]
 trk setup claude
 trk setup codex
 trk prime
-trk find "release approval" [--json] [--limit 3] [--max-chars 6000]
+trk find "release approval" [--json] [--limit 3] [--max-chars 6000] [--no-cache]
 trk find --query-stdin
 trk feedback <SEARCH_ID> --outcome useful [--rank 1]
 trk telemetry [--days 7]
