@@ -1,6 +1,6 @@
 //! What a page says about itself: its name, its other names, its opening text,
 //! and whether it is current, history or a diary.
-use super::{looked_at, normalize, terms};
+use super::{lines, looked_at, normalize, terms};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
@@ -103,8 +103,7 @@ pub struct Profile {
 
 impl Profile {
     pub fn new(path: &str, text: &str, raw: bool) -> Self {
-        let title = text
-            .lines()
+        let title = lines(text)
             .find_map(|l| l.strip_prefix("# "))
             .unwrap_or(path)
             .to_string();
@@ -146,10 +145,10 @@ impl Profile {
 
 /// Lines before the first heading after the title, without fenced code.
 fn opening(text: &str) -> Vec<&str> {
-    let mut lines = vec![];
+    let mut opening = vec![];
     let mut titled = false;
     let mut fenced = false;
-    for line in text.lines() {
+    for line in lines(text) {
         if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
             fenced = !fenced;
             continue;
@@ -162,9 +161,9 @@ fn opening(text: &str) -> Vec<&str> {
             break;
         }
         titled |= is_title;
-        lines.push(line);
+        opening.push(line);
     }
-    lines
+    opening
 }
 
 /// The value of a "Label: value" line. The line may be a list item, a quote or
@@ -321,7 +320,7 @@ fn is_history_statement(line: &str) -> bool {
 
 fn has_mostly_dated_headings(text: &str) -> bool {
     let (mut headings, mut dated) = (0, 0);
-    for line in text.lines().filter(|l| l.starts_with("##")) {
+    for line in lines(text).filter(|l| l.starts_with("##")) {
         headings += 1;
         dated += usize::from(contains_date(line));
     }

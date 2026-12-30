@@ -1,6 +1,6 @@
 use crate::{
     config, git,
-    retrieval::{self, corpus},
+    retrieval::{self, cache, corpus},
     telemetry,
 };
 use clap::Args;
@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Component, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
@@ -28,6 +28,9 @@ pub struct Find {
     pub limit: u8,
     #[arg(long, default_value_t = 6000)]
     pub max_chars: usize,
+    /// Neither use nor save prepared search data; the results are the same
+    #[arg(long)]
+    pub no_cache: bool,
     #[command(flatten)]
     pub telemetry: telemetry::Options,
 }
@@ -60,7 +63,7 @@ fn query(args: &Find) -> Result<String, String> {
     }
     Ok(q)
 }
-fn git_at(root: &std::path::Path, args: &[&str]) -> Option<String> {
+fn git_at(root: &Path, args: &[&str]) -> Option<String> {
     Command::new("git")
         .arg("-C")
         .arg(root)
@@ -74,7 +77,7 @@ fn git_at(root: &std::path::Path, args: &[&str]) -> Option<String> {
 /// Files and folders below an in-tree wiki that its repository's .gitignore files
 /// leave out, such as build output. An orphan-branch wiki has none: its folder
 /// holds nothing but the wiki.
-fn ignored(cfg: &config::Config, root: &std::path::Path) -> Result<BTreeSet<PathBuf>, String> {
+fn ignored(cfg: &config::Config, root: &Path) -> Result<BTreeSet<PathBuf>, String> {
     if cfg.mode == config::Mode::Orphan {
         return Ok(BTreeSet::new());
     }
@@ -92,7 +95,7 @@ fn ignored(cfg: &config::Config, root: &std::path::Path) -> Result<BTreeSet<Path
     let paths = out.stdout.split(|b| *b == 0).filter(|p| !p.is_empty());
     let paths = paths.map(|p| PathBuf::from(OsStr::from_bytes(p.strip_suffix(b"/").unwrap_or(p))));
     // "." means that the whole wiki is ignored. It is still the wiki.
-    Ok(paths.filter(|p| p != std::path::Path::new(".")).collect())
+    Ok(paths.filter(|p| p != Path::new(".")).collect())
 }
 fn search(args: &Find, q: &str, id: &str) -> Result<Value, String> {
     let cfg = config::load()?.ok_or("wiki not initialized; no files searched")?;
@@ -140,7 +143,11 @@ fn search(args: &Find, q: &str, id: &str) -> Result<Value, String> {
             "ignored files were searched too, because git could not list them: {e}"
         ));
     }
-    let (mut hits, about_pages) = retrieval::rank(&corpus, q);
+    let git_dir = (!args.no_cache)
+        .then(|| git_at(&root, &["rev-parse", "--absolute-git-dir"]))
+        .flatten();
+    let indexes = cache::indexes(git_dir.as_deref().map(Path::new), &corpus.pages);
+    let (mut hits, about_pages) = retrieval::rank(&corpus, &indexes, q);
     warnings.extend(about_pages);
     let total = hits.len();
     hits.truncate(usize::from(args.limit));
