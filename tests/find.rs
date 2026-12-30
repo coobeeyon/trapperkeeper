@@ -417,6 +417,114 @@ fn oversized_binary_and_unlinked_pages_are_excluded() {
     assert_eq!(v["coverage"]["pages_read"], 0);
     assert_eq!(v["hits"], json!([]));
 }
+/// An index.md of at least `bytes`, whose only useful route is its last line.
+/// The filler repeats one remote link, which is not a search target.
+fn padded_index(bytes: usize) -> String {
+    let filler =
+        "- **filler phrase / another filler phrase** — [Elsewhere](https://example.com/)\n";
+    let route = "- **zebra crossing** — [Release](pages/releases.md#permission)\n";
+    let mut index = String::new();
+    while index.len() + route.len() < bytes {
+        // Stay below the separate cap on links in one navigation file.
+        index.push_str(if index.len() < 400_000 {
+            filler
+        } else {
+            "- filler without a link\n"
+        });
+    }
+    index + route
+}
+#[test]
+fn large_index_still_routes() {
+    let r = Repo::new();
+    let index = padded_index(1_500_000);
+    assert!(index.len() >= 1_500_000);
+    fs::write(r.wiki.join("index.md"), &index).unwrap();
+    // The phrase appears in no page, so only the last index line can match it.
+    let v = r.find("zebra crossing");
+    assert_eq!(v["status"], "ok");
+    assert_eq!(v["warnings"], json!([]));
+    assert_eq!(v["hits"][0]["path"], "pages/releases.md");
+    assert_eq!(v["hits"][0]["anchor"], "permission");
+    assert_eq!(
+        v["hits"][0]["navigation"],
+        format!("index.md:{}", index.lines().count())
+    );
+}
+#[test]
+fn pages_keep_their_limit_even_when_named_like_navigation() {
+    let r = Repo::new();
+    let page = |bytes: usize| format!("# Zebra\n{}", "x".repeat(bytes - "# Zebra\n".len()));
+    fs::write(
+        r.wiki.join("toc.md"),
+        "- [Queue](pages/queue.md)\n- [Nested](pages/index.md)\n",
+    )
+    .unwrap();
+    fs::write(r.wiki.join("pages/queue.md"), page(1024 * 1024)).unwrap();
+    fs::write(r.wiki.join("pages/index.md"), page(1024 * 1024 + 1)).unwrap();
+    let v = r.find("zebra");
+    assert_eq!(v["status"], "partial");
+    assert_eq!(v["coverage"]["excluded"], 1);
+    assert_eq!(v["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(v["hits"][0]["path"], "pages/queue.md");
+}
+#[test]
+fn oversized_navigation_says_routing_is_lost() {
+    let limit = 4 * 1024 * 1024;
+    let r = Repo::new();
+    let mut index = padded_index(limit - 1000);
+    index.push_str(&"x".repeat(limit - index.len()));
+    fs::write(r.wiki.join("index.md"), &index).unwrap();
+    assert_eq!(r.find("zebra crossing")["warnings"], json!([]));
+
+    index.push('x');
+    fs::write(r.wiki.join("index.md"), &index).unwrap();
+    let v = r.find("zebra crossing");
+    assert_eq!(v["status"], "partial");
+    assert_eq!(v["hits"], json!([]));
+    let lost = "ALL index.md ROUTING IS LOST: index.md was not read (4194305 bytes is over the 4194304-byte limit)";
+    assert!(v["warnings"][0].as_str().unwrap().starts_with(lost));
+    // toc.md still routes, and the warning fits the smallest text output.
+    let out = r
+        .cmd()
+        .args(["find", "shipping", "--max-chars", "1024", "--no-telemetry"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .contains(&format!("Warning: {lost}")));
+    assert_eq!(r.find("shipping")["hits"][0]["path"], "pages/releases.md");
+
+    fs::write(r.wiki.join("toc.md"), &index).unwrap();
+    let out = r
+        .cmd()
+        .args(["find", "shipping", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .contains("toc.md: 4194305 bytes is over the 4194304-byte limit"));
+}
+#[test]
+fn too_many_navigation_links_says_routing_is_partly_lost() {
+    let r = Repo::new();
+    let route = "- **zebra crossing** — [Release](pages/releases.md)\n";
+    let filler = "- [Elsewhere](https://example.com/)\n";
+    fs::write(r.wiki.join("index.md"), filler.repeat(9_999) + route).unwrap();
+    let v = r.find("zebra crossing");
+    assert_eq!(v["warnings"], json!([]));
+    assert_eq!(v["hits"][0]["path"], "pages/releases.md");
+    fs::write(r.wiki.join("index.md"), filler.repeat(10_000) + route).unwrap();
+    let v = r.find("zebra crossing");
+    assert_eq!(v["status"], "partial");
+    assert_eq!(v["hits"], json!([]));
+    assert_eq!(
+        v["warnings"][0],
+        "PART OF index.md ROUTING IS LOST: links after the first 10000 were not searched"
+    );
+}
 #[test]
 fn reference_links_spaces_unicode_and_controls_are_handled() {
     let r = Repo::new();

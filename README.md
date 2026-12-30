@@ -133,10 +133,13 @@ Exit codes: 0 = results or partial coverage (inspect `hits`); 3 = no match in
 complete declared coverage; 2 = invalid input/budget; 1 = unavailable wiki.
 An empty `partial` result does not prove that knowledge is absent.
 
-Reads are bounded to 1 MiB per file, 2,000 targets, 64 MiB accepted corpus,
+Reads are bounded to 1 MiB per page, 4 MiB each for the root `index.md` and
+`toc.md`, 2,000 targets, 64 MiB accepted corpus,
 10,000 navigation links per navigation file, 64 entries per target across both
 navigation files, and 4 KiB per navigation entry. Exceeding a
-limit marks coverage partial. Non-UTF-8, nonregular, hard-linked, symlinked and
+limit marks coverage partial. A navigation file that cannot be read, or has too
+many links, also gets a warning saying that its routing is lost.
+Non-UTF-8, nonregular, hard-linked, symlinked and
 traversing targets are excluded. Descriptor-relative reads prevent linked pages
 from escaping the configured canonical wiki root. The configured path must be
 repository-relative without `..`, and its canonical root must remain within
