@@ -39,6 +39,8 @@ pub struct Known {
 pub struct Files {
     folder: PathBuf,
     tokenizer: Vec<u8>,
+    /// The net's file when it was opened, however new it was then.
+    opened: Stat,
     /// Vectors from models that differ in this must not be compared.
     pub identity: Digest32,
     /// To be saved for next time. All zero if the file is too new to be sure.
@@ -90,6 +92,7 @@ impl Files {
         Ok(Self {
             folder: folder.into(),
             tokenizer,
+            opened: now,
             identity: identity.finalize().into(),
             known,
         })
@@ -106,14 +109,14 @@ impl Files {
 
     pub fn load(&self, tokenizer: Tokenizer) -> Result<Model, String> {
         let path = self.folder.join(NET);
-        let before = stat(&path).map_err(read_error(&path))?;
-        let net = Net::load_file(&path).map_err(|e| format!("cannot use {NET}: {e}"))?;
         // `identity` must be that of the net in use.
-        let after = stat(&path).map_err(read_error(&path))?;
-        let known = self.known.stat;
-        if before != after || (known != Stat::default() && known != after) {
-            return Err(format!("{NET} was replaced just now"));
-        }
+        let same = || match stat(&path).map_err(read_error(&path))? == self.opened {
+            true => Ok(()),
+            false => Err(format!("{NET} was replaced just now")),
+        };
+        same()?;
+        let net = Net::load_file(&path).map_err(|e| format!("cannot use {NET}: {e}"))?;
+        same()?;
         let ids = net.node_id("input_ids");
         Ok(Model {
             ids: ids.map_err(|e| format!("cannot use {NET}: {e}"))?,
@@ -203,4 +206,25 @@ impl Runner<'_> {
 /// What the model gets to read for a passage.
 pub fn input(names: &str, text: &str) -> String {
     format!("{names}\n{text}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_net_replaced_after_it_was_identified_is_not_used() {
+        let folder = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| std::fs::write(folder.path().join(name), text);
+        write(TOKENIZER, r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"[UNK]":0},"unk_token":"[UNK]"}}"#).unwrap();
+        write(NET, "net A").unwrap();
+        let files = Files::open(folder.path(), Known::default()).unwrap();
+        // Too new for its digest to be remembered, which must not matter here.
+        assert_eq!(files.known.stat, Stat::default());
+        let load = || files.load(files.tokenizer().unwrap()).err().unwrap();
+        assert!(load().starts_with("cannot use model.onnx"), "{}", load());
+        write("new", "net B").unwrap();
+        std::fs::rename(folder.path().join("new"), folder.path().join(NET)).unwrap();
+        assert_eq!(load(), "model.onnx was replaced just now");
+    }
 }

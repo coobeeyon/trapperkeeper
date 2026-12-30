@@ -129,6 +129,10 @@ pub struct Hit {
     /// The root log, in a search that does not ask about the past.
     #[serde(skip)]
     last: bool,
+    /// Every word of the search is somewhere in the text of the page. A term such
+    /// as "pump.rs" may be there as part of a longer one, so only its words count.
+    #[serde(skip)]
+    has_every_word: bool,
 }
 
 /// Whether the whole query is a name of the page, from weakest to strongest.
@@ -707,6 +711,12 @@ fn rank_page(
             Named::No
         },
         last: root_log && !past,
+        has_every_word: {
+            let mut found = vec![false; wanted.weights.len()];
+            places.iter().for_each(|(_, term)| found[*term] = true);
+            let mut terms = wanted.weights.iter().zip(found);
+            terms.all(|((term, _), found)| found || term.contains(['-', '_', '/', '.']))
+        },
         score,
         preference: nav.map_or(usize::MAX, |n| n.preference),
     })

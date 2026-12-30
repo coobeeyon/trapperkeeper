@@ -275,7 +275,8 @@ uses saved vectors, but makes and saves none.
 
 **How pages are ranked.** Half of the score is words, relative to the best page. The
 other half is the similarity of the page's nearest passage, from 1 for the nearest page
-to 0 for the 101st. History loses one standard deviation of similarity, unless the search asks
+to 0 for the 101st. A page that contains the whole search word for word, such as a pasted
+error text or identifier, counts as the nearest. History loses one standard deviation of similarity, unless the search asks
 about the past. A page whose own name is the search still comes first and the wiki's `log.md` last.
 Diaries get no vectors, because some part of them is near to anything. A page without a
 word of the search is only a result from a similarity of 0.68 on.
@@ -283,7 +284,7 @@ The excerpt shows the passage that did more for the score. Results then have the
 `lexical-v3+meaning-v1`, a score of up to about 1,000, a `similarity`, and in JSON
 `coverage.passages` with the number of passages and of those without a vector.
 
-In a wiki of 460 pages a search takes 0.02 to 0.06 s longer, and about 210 MB of memory
+In a wiki of 460 pages a search takes 0.05 to 0.1 s longer, and about 210 MB of memory
 instead of 70.
 
 ## Private retrieval telemetry

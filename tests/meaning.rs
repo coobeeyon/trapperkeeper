@@ -519,6 +519,51 @@ fn a_diary_has_no_vectors_and_that_is_no_advantage() {
 }
 
 #[test]
+fn exact_text_is_not_buried_by_pages_about_the_subject() {
+    let about = "Every invoice, bill and payment is kept.\n".repeat(6);
+    let text = "tap reader error E12 in src/lamp-unit.rs";
+    let accounts = format!("# Accounts\n{about}The terminal said: {text}\n");
+    let pages = [
+        ("accounts.md", accounts.as_str()),
+        (
+            "tap-a.md",
+            "# Tap\nThe tap, valve and faucet. A reader error is rare.\n",
+        ),
+        ("tap-b.md", "# Faucet\nTap and valve; error E12 reader.\n"),
+        ("tap-c.md", "# Valve\nThe tap reader and its error lamp.\n"),
+        ("harbour.md", "# Harbour\nThe ferry and the ship.\n"),
+    ];
+    let wiki = Wiki::new(&pages);
+    // As it is, pasted with quotes, and with another line break. Then a part that
+    // ends within a path, and text about the past.
+    for query in [
+        text,
+        "`Tap reader  error E12 in src/lamp-unit.rs`",
+        "tap reader error E12",
+    ] {
+        let (_, v) = wiki.find("model", query, &[]);
+        assert_eq!(v["ranker"], "lexical-v3+meaning-v1");
+        assert_eq!(paths(&v)[0], "accounts.md", "{query}");
+        assert!(found(&v)[0].1.contains(text), "{query}");
+    }
+    wiki.write(
+        "lamp.md",
+        &format!("# Money\n{about}See src/lamp-unit.rs.\n"),
+    );
+    wiki.write("other.md", "# Other\nThe lamp unit, or rs.\n");
+    let (_, v) = wiki.find("model", "lamp-unit.rs", &[]);
+    let mut first = paths(&v)[..2].to_vec();
+    first.sort_unstable();
+    assert_eq!(first, ["accounts.md", "lamp.md"]);
+
+    // A diary has no vectors, also not in a search with a word such as "old".
+    let diary = "# Work log\n## 2026-01-01\ncannot open old tap file\n";
+    wiki.write("work-log.md", diary);
+    let (_, v) = wiki.find("model", "cannot open old tap file", &[]);
+    assert_eq!(paths(&v)[0], "work-log.md");
+}
+
+#[test]
 fn many_searches_at_once_with_a_model_see_current_pages() {
     let wiki = large();
     assert!(wiki.prepare("model").0);

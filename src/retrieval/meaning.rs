@@ -209,7 +209,9 @@ pub fn combine(
     found: Found,
     query: &str,
 ) -> Vec<Hit> {
-    let terms = terms(&normalize(query));
+    let whole = normalize(query);
+    let whole = whole.trim_matches(['"', '“', '”', '`']);
+    let terms = terms(whole);
     let past = profile::asks_about_the_past(&terms);
     let weights = terms.iter().map(|t| (t.clone(), 1)).collect();
     let wanted = Wanted { terms, weights };
@@ -247,12 +249,20 @@ pub fn combine(
     {
         let by_words = by_words.remove(&page.path);
         let words = by_words.as_ref().map(|hit| hit.score as f64 / top);
-        let meaning = near.map(meaning);
+        // Whoever searches for the very text of a page means that page, whatever
+        // the rest of it is about. One word alone says no such thing.
+        let verbatim = whole.contains([' ', '-', '_', '/', '.'])
+            && by_words.as_ref().is_some_and(|hit| hit.has_every_word)
+            && contains(&normalize(&page.text), whole);
+        let meaning = match verbatim && profile.kind != profile::Kind::Diary {
+            true => Some(1.0),
+            false => near.map(meaning),
+        };
         let similarity = found.as_ref().map(|near| near.similarity);
         let score = match (words, meaning) {
             // Usually a diary loses enough by the rules for words. Where it does not,
             // having no vectors must not be an advantage.
-            (Some(words), None) if past && profile.kind == profile::Kind::Diary => {
+            (Some(words), None) if past && !verbatim && profile.kind == profile::Kind::Diary => {
                 (1.0 - MEANING) * words
             }
             // A diary, or its vectors are not made yet: it ranks by its words.
@@ -264,7 +274,7 @@ pub fn combine(
         // Show the passage that did more for the score.
         let show = found
             .as_ref()
-            .filter(|_| meaning.unwrap_or(0.0) > words.unwrap_or(0.0));
+            .filter(|_| !verbatim && meaning.unwrap_or(0.0) > words.unwrap_or(0.0));
         let hit = match (by_words, show) {
             (Some(hit), None) => hit,
             (Some(hit), Some(_)) if hit.named == Named::Yes => hit,
@@ -289,6 +299,18 @@ pub fn combine(
             .then(a.path.cmp(&b.path))
     });
     hits.into_iter().map(|(_, hit)| hit).collect()
+}
+
+/// Whether a text contains another one, not cut out of a longer word or number.
+fn contains(text: &str, part: &str) -> bool {
+    let joined = |a: Option<char>, b: Option<char>| {
+        a.is_some_and(char::is_alphanumeric) && b.is_some_and(char::is_alphanumeric)
+    };
+    let (first, last) = (part.chars().next(), part.chars().next_back());
+    text.match_indices(part).any(|(start, _)| {
+        let after = text[start + part.len()..].chars().next();
+        !joined(text[..start].chars().next_back(), first) && !joined(last, after)
+    })
 }
 
 /// A place without the parts of words at its ends. None if there is no such place.
@@ -359,6 +381,7 @@ fn show_passage(
         preference: usize::MAX,
         named: Named::No,
         last: false,
+        has_every_word: false,
     });
     Some(Hit {
         heading: clip(heading, 160),
@@ -371,4 +394,24 @@ fn show_passage(
         passage_terms,
         ..hit
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::contains;
+
+    #[test]
+    fn a_text_is_not_found_inside_longer_words() {
+        for (text, part, expected) in [
+            ("see error e12: no tap.", "e12: no tap", true),
+            ("see error e123 or e12", "error e12", false),
+            ("error e123, error e12", "error e12", true),
+            ("in src/pump.rs", "pump.rs", true),
+            ("in src/mypump.rs", "pump.rs", false),
+            ("größe über", "ße über", false),
+            ("a --dry-run", "--dry-run", true),
+        ] {
+            assert_eq!(contains(text, part), expected, "{part} in {text}");
+        }
+    }
 }
